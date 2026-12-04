@@ -2199,7 +2199,9 @@ def _init_schema(conn):
             delta INTEGER NOT NULL,
             detectado_em TEXT NOT NULL,
             upload_id INTEGER,
-            status TEXT DEFAULT 'pendente'
+            status TEXT DEFAULT 'pendente',
+            vendido_periodo INTEGER,
+            entrada INTEGER
         )
     """)
     # Classificação veterinária dos medicamentos (classe terapêutica, espécie
@@ -2507,6 +2509,18 @@ def _init_schema(conn):
                         "WHERE COALESCE(motivo, '') = ''"
                     )
                     break
+        conn.commit()
+    except Exception:
+        pass
+
+    # Entrada corrigida pelas vendas do período (ver _SQL_ENTRADA). As linhas
+    # antigas ficam com NULL e caem no delta > 0 de antes.
+    try:
+        ve_cols = {row[1] for row in conn.execute("PRAGMA table_info(variacao_estoque)").fetchall()}
+        if ve_cols and "vendido_periodo" not in ve_cols:
+            conn.execute("ALTER TABLE variacao_estoque ADD COLUMN vendido_periodo INTEGER")
+        if ve_cols and "entrada" not in ve_cols:
+            conn.execute("ALTER TABLE variacao_estoque ADD COLUMN entrada INTEGER")
         conn.commit()
     except Exception:
         pass
@@ -3006,6 +3020,12 @@ def _dias_desde(data_str: str) -> int:
 # arredondamento e pequenas diferenças de corte entre os dois relatórios.
 _TOL_SAIDA_VENDA = 1
 
+# Entrada de uma linha de variacao_estoque: saldo novo − anterior + vendas do
+# período entre os dois uploads (coluna `entrada`, gravada por
+# detectar_e_registrar_variacoes). Linhas antigas, sem a coluna preenchida,
+# caem no delta > 0 de antes. Mesma expressão no camda-mcp (movimentacoes.ts).
+_SQL_ENTRADA = "COALESCE(entrada, CASE WHEN delta > 0 THEN delta ELSE 0 END)"
+
 
 @st.cache_data(ttl=60)
 def checar_saidas_sem_venda(apenas_pendentes: bool = True) -> list:
@@ -3124,7 +3144,7 @@ _DIAS_ENTRADA_CONTAGEM = 2
 
 
 def _incluir_entradas_na_contagem(entradas: list, conn) -> None:
-    """Coloca os produtos que ENTRARAM no estoque (delta > 0 em
+    """Coloca os produtos que ENTRARAM no estoque (_SQL_ENTRADA > 0 em
     variacao_estoque: compra/recebimento/produto novo) na lista de contagem
     (contagem_itens), para conferir fisicamente o que chegou.
 
@@ -3300,8 +3320,8 @@ def _registrar_alertas_no_banco():
 
     try:
         for codigo, produto, delta, detectado_em in conn.execute(
-            "SELECT codigo, produto, delta, detectado_em FROM variacao_estoque "
-            "WHERE delta > 0 AND status = 'pendente'"
+            f"SELECT codigo, produto, {_SQL_ENTRADA}, detectado_em FROM variacao_estoque "
+            f"WHERE {_SQL_ENTRADA} > 0 AND status = 'pendente'"
         ).fetchall():
             _novo("aumento_estoque", f"{codigo}|{str(detectado_em)[:10]}")
     except Exception:
@@ -3319,8 +3339,8 @@ def _registrar_alertas_no_banco():
         # Um mesmo código pode ter várias entradas na janela (uploads
         # diferentes): acumula o delta e guarda o qtd_atual mais recente.
         for codigo, produto, delta, detectado_em, qtd_atual in conn.execute(
-            "SELECT codigo, produto, delta, detectado_em, qtd_atual FROM variacao_estoque "
-            "WHERE delta > 0 AND detectado_em >= ? ORDER BY detectado_em ASC",
+            f"SELECT codigo, produto, {_SQL_ENTRADA}, detectado_em, qtd_atual FROM variacao_estoque "
+            f"WHERE {_SQL_ENTRADA} > 0 AND detectado_em >= ? ORDER BY detectado_em ASC",
             (corte_ent,),
         ).fetchall():
             chave = f"{codigo}|{str(detectado_em)[:10]}"
@@ -3456,8 +3476,8 @@ def _ler_alertas_para_exibir() -> dict:
         chaves = ativos["aumento_estoque"]
         try:
             aumentos = conn.execute(
-                "SELECT codigo, produto, delta, detectado_em FROM variacao_estoque "
-                "WHERE delta > 0 AND status = 'pendente'"
+                f"SELECT codigo, produto, {_SQL_ENTRADA}, detectado_em FROM variacao_estoque "
+                f"WHERE {_SQL_ENTRADA} > 0 AND status = 'pendente'"
             ).fetchall()
             for codigo, produto, delta, detectado_em in aumentos:
                 if f"{codigo}|{str(detectado_em)[:10]}" in chaves:
@@ -3591,8 +3611,8 @@ def checar_e_registrar_alertas() -> dict:
     # ── Aumentos de estoque ───────────────────────────────────────────────
     try:
         aumentos = conn.execute(
-            "SELECT codigo, produto, delta, detectado_em FROM variacao_estoque "
-            "WHERE delta > 0 AND status = 'pendente'"
+            f"SELECT codigo, produto, {_SQL_ENTRADA}, detectado_em FROM variacao_estoque "
+            f"WHERE {_SQL_ENTRADA} > 0 AND status = 'pendente'"
         ).fetchall()
         for codigo, produto, delta, detectado_em in aumentos:
             chave = f"{codigo}|{str(detectado_em)[:10]}"
@@ -7450,11 +7470,19 @@ def upload_mestre(records: list, do_sync: bool = True) -> tuple:
         return (False, f"❌ Erro: {_msg_erro_banco(e)}")
 
 
-def upload_parcial(records: list, zerados: list = None, do_sync: bool = True) -> tuple:
-    """Recebe records já parseados e lista opcional de códigos com estoque zerado."""
+def upload_parcial(records: list, zerados: list = None, do_sync: bool = True,
+                   data_ref: str = None, agora: str = None) -> tuple:
+    """Recebe records já parseados e lista opcional de códigos com estoque zerado.
+
+    data_ref: dia de referência das vendas da planilha ("YYYY-MM-DD"); é a
+    mesma data passada a save_vendas_historico. Padrão: dia de `agora`.
+    agora: timestamp do upload ("YYYY-MM-DD HH:MM:SS", Brasília). Padrão:
+    datetime.now(). A extração automática (extracao_totvs.py) passa os dois.
+    """
     try:
         conn = get_db()
-        now = datetime.now(tz=_BRT).strftime("%Y-%m-%d %H:%M:%S")
+        now = agora or datetime.now(tz=_BRT).strftime("%Y-%m-%d %H:%M:%S")
+        data_ref = data_ref or now[:10]
 
         # Remover produtos ignorados antes de inserir no banco
         records = [r for r in records if not _is_produto_ignorado(r.get("produto", ""))]
@@ -7465,10 +7493,32 @@ def upload_parcial(records: list, zerados: list = None, do_sync: bool = True) ->
             _seen[r["codigo"]] = r
         records = list(_seen.values())
 
-        # Buscar códigos existentes com snapshot de ciclo (1 query)
-        existing = {row[0]: (row[1], row[2]) for row in conn.execute(
-            "SELECT codigo, qtd_sistema_na_contagem, status_ciclo FROM estoque_mestre"
-        ).fetchall()}
+        # Buscar códigos existentes com snapshot de ciclo (1 query). Lido
+        # ANTES de qualquer escrita: depois do 1º INSERT os SELECTs vão ao Turso.
+        _rows_mestre = conn.execute(
+            "SELECT codigo, qtd_sistema_na_contagem, status_ciclo, qtd_sistema, produto "
+            "FROM estoque_mestre"
+        ).fetchall()
+        existing = {row[0]: (row[1], row[2]) for row in _rows_mestre}
+        estado_atual = {row[0]: row[3] for row in _rows_mestre}
+        _nome_mestre = {row[0]: row[4] for row in _rows_mestre}
+
+        # Vendido entre o upload anterior e este: a entrada soma de volta.
+        _zer_dicts = [z for z in (zerados or []) if isinstance(z, dict)]
+        vendas_periodo = vendas_desde_upload_anterior(
+            conn,
+            {r["codigo"]: r.get("qtd_vendida", 0) for r in list(records) + _zer_dicts},
+            data_ref, now,
+        )
+        # Zerados (vieram com estoque 0) que tinham saldo: viram saída em
+        # variacao_estoque, como os ausentes do upload de estoque.
+        _zer_cods = [z["codigo"] if isinstance(z, dict) else z for z in (zerados or [])]
+        ausentes_z = [
+            {"codigo": c, "produto": _nome_mestre.get(c) or c,
+             "qtd_sistema": int(estado_atual.get(c) or 0)}
+            for c in dict.fromkeys(_zer_cods)
+            if c in estado_atual and (estado_atual.get(c) or 0) > 0
+        ]
 
         # Detecta produtos que tinham conferência e mudaram qtd_sistema
         invalidar_ciclo = []
@@ -7509,7 +7559,11 @@ def upload_parcial(records: list, zerados: list = None, do_sync: bool = True) ->
         """, [now, "PARCIAL", "", len(records), len(novos_data), len(update_data), n_div])
         upload_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
-        detectar_e_registrar_variacoes(records, conn, now, upload_id, include_novos=True)
+        detectar_e_registrar_variacoes(
+            records, conn, now, upload_id, include_novos=True,
+            estado_atual=estado_atual, ausentes=ausentes_z,
+            vendas_periodo=vendas_periodo,
+        )
 
         # BATCH updates e inserts
         # Preserva status, diferenca e qtd_fisica para produtos com divergência existente.
@@ -8090,9 +8144,67 @@ def _detectar_reposicao_batch(records: list, conn, now: str) -> int:
     return len(to_insert) + len(to_update)
 
 
+def vendas_desde_upload_anterior(conn, vendas_novas: dict, data_ref: str, antes_de: str) -> dict:
+    """Unidades vendidas ENTRE o upload de estoque anterior e este, por
+    _codigo_key — o que a entrada precisa somar de volta (ver _SQL_ENTRADA).
+
+    vendas_historico guarda, por (código, dia de referência), a venda ACUMULADA
+    do dia na última planilha que subiu (o upload parcial substitui o valor).
+    Então, antes de gravar a planilha nova:
+      - mesmo dia de referência: vendido no período = acumulado novo − o que já
+        está gravado para o dia (o acumulado no upload anterior);
+      - dias INTEIROS entre o upload anterior e o dia desta planilha (ex.: um
+        dia que subiu por outro caminho) entram somados.
+    O resto do dia do upload anterior, depois dele, não aparece em planilha
+    nenhuma com filtro de "hoje" — fica de fora (limite conhecido).
+
+    vendas_novas: {codigo: qtd_vendida acumulada do dia nesta planilha}.
+    antes_de: timestamp deste upload ("YYYY-MM-DD HH:MM:SS").
+    """
+    try:
+        row = conn.execute(
+            "SELECT MAX(data) FROM historico_uploads WHERE data < ?", (antes_de,)
+        ).fetchone()
+        dia_ant = str(row[0])[:10] if row and row[0] else None
+    except Exception:
+        dia_ant = None
+
+    ja: dict = {}
+    meio: dict = {}
+    try:
+        for cod, q in conn.execute(
+            "SELECT codigo, SUM(qtd_vendida) FROM vendas_historico "
+            "WHERE data_upload = ? GROUP BY codigo", (data_ref,),
+        ).fetchall():
+            k = _codigo_key(cod)
+            ja[k] = ja.get(k, 0) + int(q or 0)
+        if dia_ant and dia_ant < data_ref:
+            for cod, q in conn.execute(
+                "SELECT codigo, SUM(qtd_vendida) FROM vendas_historico "
+                "WHERE data_upload > ? AND data_upload < ? GROUP BY codigo",
+                (dia_ant, data_ref),
+            ).fetchall():
+                k = _codigo_key(cod)
+                meio[k] = meio.get(k, 0) + int(q or 0)
+    except Exception as _e_db:
+        logging.getLogger("camda").warning("vendas do período: %s", _e_db)
+
+    out = dict(meio)
+    for cod, q in (vendas_novas or {}).items():
+        k = _codigo_key(cod)
+        out[k] = out.get(k, 0) + max(0, int(q or 0) - ja.get(k, 0))
+    return {k: v for k, v in out.items() if v > 0}
+
+
+def _entrada_calc(delta: int, vendido) -> int:
+    """Entrada = saldo novo − saldo anterior + vendas do período (nunca < 0).
+    vendido None = upload sem vendas (planilha só de estoque): vale o delta."""
+    return max(0, int(delta) + (int(vendido) if vendido is not None else 0))
+
+
 def detectar_e_registrar_variacoes(records: list, conn, now: str, upload_id: int,
                                    include_novos: bool = False, estado_atual: dict = None,
-                                   ausentes: list = None):
+                                   ausentes: list = None, vendas_periodo: dict = None):
     """Registra em variacao_estoque o que mudou entre o estoque atual e o
     upload.
 
@@ -8103,39 +8215,55 @@ def detectar_e_registrar_variacoes(records: list, conn, now: str, upload_id: int
     o alerta de possível transferência nunca dispara. Cada ausente vira uma
     saída de qtd_anterior → 0. Quem chama decide quando a ausência é
     significativa (MESTRE sempre; parcial só quando o usuário confirma).
+
+    `vendas_periodo` ({_codigo_key: un}, de vendas_desde_upload_anterior) é o
+    que vendeu entre o upload anterior e este. Com ele cada linha grava
+    `vendido_periodo` e `entrada` = delta + vendido (>= 0): chegou 100 e
+    vendeu 30 no meio do caminho → delta +70, entrada 100. Chegou 20 e vendeu
+    30 → delta −10, entrada 20 (a linha é gravada mesmo com delta 0).
+    None = upload sem vendas: vendido_periodo NULL e entrada = max(delta, 0).
     """
     if estado_atual is None:
         estado_atual = {
             row[0]: row[1]
             for row in conn.execute("SELECT codigo, qtd_sistema FROM estoque_mestre").fetchall()
         }
+    def _vend(cod):
+        if vendas_periodo is None:
+            return None
+        return int(vendas_periodo.get(_codigo_key(cod), 0))
+
     variacoes = []
+
+    def _add(cod, produto, qtd_ant, qtd_nova):
+        delta = qtd_nova - qtd_ant
+        vend = _vend(cod)
+        entrada = _entrada_calc(delta, vend)
+        if delta == 0 and entrada == 0:
+            return
+        variacoes.append((
+            cod, produto, qtd_ant, qtd_nova, delta, now, upload_id, "pendente",
+            vend, entrada,
+        ))
+
     for r in records:
         cod = r["codigo"]
         qtd_nova = r["qtd_sistema"]
         qtd_ant = estado_atual.get(cod)
-        if qtd_ant is not None and qtd_ant != qtd_nova:
-            variacoes.append((
-                cod, r["produto"], qtd_ant, qtd_nova,
-                qtd_nova - qtd_ant, now, upload_id, "pendente"
-            ))
-        elif include_novos and qtd_ant is None and qtd_nova > 0:
-            variacoes.append((
-                cod, r["produto"], 0, qtd_nova,
-                qtd_nova, now, upload_id, "pendente"
-            ))
+        if qtd_ant is not None:
+            _add(cod, r["produto"], qtd_ant, qtd_nova)
+        elif include_novos and qtd_nova > 0:
+            _add(cod, r["produto"], 0, qtd_nova)
     for a in (ausentes or []):
         qtd_ant = int(a.get("qtd_sistema") or 0)
         if qtd_ant <= 0:
             continue
-        variacoes.append((
-            a["codigo"], a["produto"], qtd_ant, 0,
-            -qtd_ant, now, upload_id, "pendente"
-        ))
+        _add(a["codigo"], a["produto"], qtd_ant, 0)
     if variacoes:
         _insert_many(conn, "variacao_estoque", [
             "codigo", "produto", "qtd_anterior", "qtd_atual",
             "delta", "detectado_em", "upload_id", "status",
+            "vendido_periodo", "entrada",
         ], variacoes)
         get_variacoes.clear()
         get_variacoes_pendentes_count.clear()
@@ -16556,11 +16684,13 @@ new Chart(document.getElementById('coop-chart'),{
         _dias_ent = _dias_map[_ent_periodo]
         _corte_ent = (_hoje_ent - timedelta(days=_dias_ent)).isoformat()
 
-        # ── Carregar variacao_estoque (apenas delta > 0 = entradas) ──────────
+        # ── Carregar variacao_estoque (entradas = _SQL_ENTRADA > 0) ──────────
+        # Entrada = saldo novo − anterior + vendas do período entre os uploads:
+        # chegou 100 e vendeu 30 no meio do caminho aparece como +100, não +70.
         try:
             _sql_var = (
-                "SELECT codigo, produto, qtd_anterior, qtd_atual, delta, detectado_em, status "
-                "FROM variacao_estoque WHERE delta > 0"
+                f"SELECT codigo, produto, qtd_anterior, qtd_atual, {_SQL_ENTRADA}, detectado_em, status, "
+                f"COALESCE(vendido_periodo, 0) FROM variacao_estoque WHERE {_SQL_ENTRADA} > 0"
             )
             if _dias_ent < 3650:
                 _sql_var += f" AND detectado_em >= '{_corte_ent}'"
@@ -16568,11 +16698,11 @@ new Chart(document.getElementById('coop-chart'),{
             _rows_var = get_db().execute(_sql_var).fetchall()
             _df_var = pd.DataFrame(
                 _rows_var,
-                columns=["codigo", "produto", "qtd_anterior", "qtd_atual", "delta", "detectado_em", "status"],
+                columns=["codigo", "produto", "qtd_anterior", "qtd_atual", "delta", "detectado_em", "status", "vendido"],
             )
         except Exception as _e_db:
             _avisar_erro_banco('entradas e saídas (Movimentações)', _e_db)
-            _df_var = pd.DataFrame(columns=["codigo", "produto", "qtd_anterior", "qtd_atual", "delta", "detectado_em", "status"])
+            _df_var = pd.DataFrame(columns=["codigo", "produto", "qtd_anterior", "qtd_atual", "delta", "detectado_em", "status", "vendido"])
 
         # ── Carregar lancamentos_manuais ─────────────────────────────────────
         try:
@@ -16619,10 +16749,10 @@ new Chart(document.getElementById('coop-chart'),{
             return int((df[col].str[:10] >= desde).sum())
 
         try:
-            _kpi_var_hoje  = get_db().execute("SELECT COUNT(*) FROM variacao_estoque WHERE delta>0 AND detectado_em>=?", (_hoje_str,)).fetchone()[0]
-            _kpi_var_7d    = get_db().execute("SELECT COUNT(*) FROM variacao_estoque WHERE delta>0 AND detectado_em>=?", (_7d_str,)).fetchone()[0]
-            _kpi_var_30d   = get_db().execute("SELECT COUNT(*) FROM variacao_estoque WHERE delta>0 AND detectado_em>=?", (_30d_str,)).fetchone()[0]
-            _kpi_pend      = get_db().execute("SELECT COUNT(*) FROM variacao_estoque WHERE delta>0 AND status='pendente'").fetchone()[0]
+            _kpi_var_hoje  = get_db().execute(f"SELECT COUNT(*) FROM variacao_estoque WHERE {_SQL_ENTRADA}>0 AND detectado_em>=?", (_hoje_str,)).fetchone()[0]
+            _kpi_var_7d    = get_db().execute(f"SELECT COUNT(*) FROM variacao_estoque WHERE {_SQL_ENTRADA}>0 AND detectado_em>=?", (_7d_str,)).fetchone()[0]
+            _kpi_var_30d   = get_db().execute(f"SELECT COUNT(*) FROM variacao_estoque WHERE {_SQL_ENTRADA}>0 AND detectado_em>=?", (_30d_str,)).fetchone()[0]
+            _kpi_pend      = get_db().execute(f"SELECT COUNT(*) FROM variacao_estoque WHERE {_SQL_ENTRADA}>0 AND status='pendente'").fetchone()[0]
             _kpi_lanc_30d  = get_db().execute("SELECT COUNT(*) FROM lancamentos_manuais WHERE registrado_em>=?", (_30d_str,)).fetchone()[0]
         except Exception:
             _kpi_var_hoje = _kpi_var_7d = _kpi_var_30d = _kpi_pend = _kpi_lanc_30d = 0
@@ -16670,12 +16800,17 @@ new Chart(document.getElementById('coop-chart'),{
                     else '<span class="ent-badge ent-verif">verificado</span>'
                 )
                 _qty_info = f'{int(_rv["qtd_anterior"])} → {int(_rv["qtd_atual"])}'
+                _vend_v = int(_rv["vendido"] or 0)
+                _vend_info = (
+                    f'<span class="ent-qty">venda período: {_vend_v}</span>' if _vend_v > 0 else ""
+                )
                 _html_var.append(
                     f'<div class="ent-row">'
                     f'<span class="ent-cod">{_rv["codigo"]}</span>'
                     f'<span class="ent-prod">{_nome_v}</span>'
                     f'<span class="ent-qty">{_qty_info}</span>'
                     f'<span class="ent-delta">+{int(_rv["delta"])}</span>'
+                    f'{_vend_info}'
                     f'<span class="ent-date">{_data_v}</span>'
                     f'{_badge_v}'
                     f'</div>'
@@ -16926,7 +17061,10 @@ with st.expander("📤 Upload de Planilha", expanded=not has_mestre):
                                 records, do_sync=False, zerar_ausentes=_zerar_ausentes
                             )
                         else:
-                            ok_up, msg = upload_parcial(records, zerados, do_sync=False)
+                            ok_up, msg = upload_parcial(
+                                records, zerados, do_sync=False,
+                                data_ref=data_planilha.isoformat(),
+                            )
 
                     if ok_up:
                         _post_errors = []

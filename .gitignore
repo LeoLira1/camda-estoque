@@ -31,3 +31,8 @@ platform-*.zip
 android-sdk-downloads/
 # Added by code-review-graph
 .code-review-graph/
+
+# Extração TOTVS (extracao_totvs.py): prints de debug e planilha temporária
+extracao_debug/
+.totvs_*.xlsx
+.extracao_tmp.xlsx
