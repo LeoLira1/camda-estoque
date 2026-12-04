@@ -189,6 +189,13 @@ antemão em vez de redescobri-las:
   resumo operacional à direita) — breakpoints em 980px e 720px. Se mudar o
   conteúdo do header, reveja esses paddings.
 
+## Histórico de lotes (`lotes_historico.py`)
+
+- `validade_lotes` é apagada a cada upload; `lotes_historico` (PK filial+produto+lote)
+  guarda o que já apareceu. `sincronizar()` roda depois do commit do upload, e falha
+  ali não desfaz o upload. `lotes_conferidos` é a conferência física, à parte.
+- UI: expander "🗂️ Histórico de lotes" na aba 📅 Validade.
+
 ## Cota de row reads do Turso (o que gasta e o que não gasta)
 
 - **Leitura normal do app é grátis**: sai da réplica local. Conta na cota só o que

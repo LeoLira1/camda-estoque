@@ -40,6 +40,7 @@ from inventario_ciclico_tab import (
 )
 from historico_contagem_tab import build_historico_contagem_tab as _render_historico_contagem_tab
 from etiquetas_tab import build_etiquetas_tab as _render_etiquetas_tab
+import lotes_historico
 from theme import ROOT_VARS as _THEME_ROOT_VARS
 
 # ── Page Config ──────────────────────────────────────────────────────────────
@@ -2009,6 +2010,8 @@ def _init_schema(conn):
             uploaded_em TEXT NOT NULL
         )
     """)
+    # Histórico de lotes (lotes_historico.py): cria e carrega a planilha atual.
+    lotes_historico.criar_tabelas(conn)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS alertas_disparados (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2675,7 +2678,8 @@ def _schema_version() -> str:
     import hashlib
     h = hashlib.sha1()
     _base = os.path.dirname(os.path.abspath(__file__))
-    for _nome in ("app_turso.py", "db_mapa.py", "inventario_ciclico_tab.py"):
+    for _nome in ("app_turso.py", "db_mapa.py", "inventario_ciclico_tab.py",
+                  "lotes_historico.py"):
         try:
             with open(os.path.join(_base, _nome), "rb") as _f:
                 h.update(_f.read())
@@ -8224,6 +8228,11 @@ def save_validade_lotes(df: pd.DataFrame) -> bool:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, rows)
         conn.commit()
+        # Fora da transação do upload: se o histórico falhar, a validade já está salva.
+        try:
+            lotes_historico.sincronizar(conn)
+        except Exception as e:
+            st.toast(f"⚠️ Validade salva, mas o histórico de lotes falhou: {_msg_erro_banco(e)}")
         sync_db()
         get_validade_lotes.clear()
         get_validade_upload_date.clear()
@@ -15205,6 +15214,8 @@ new Chart(document.getElementById('coop-chart'),{
                 except Exception as e:
                     st.error(f"❌ Erro ao processar planilha: {_msg_erro_banco(e)}")
                     st.info("Verifique se é a planilha SIG de validade com as colunas: FILIAL, GRUPO, PRODUTO, LOTE, FABRICAÇÃO, VENCIMENTO, QUANTIDADE, VALOR")
+
+        lotes_historico.render_historico_lotes(get_db, sync_db)
 
         # ── Carrega dados do banco ────────────────────────────────────────────
         df_val_db = get_validade_lotes()
