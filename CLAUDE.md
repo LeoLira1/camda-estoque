@@ -194,12 +194,14 @@ antemão em vez de redescobri-las:
 - **Entrada = saldo novo − saldo anterior + vendas do período, SÓ quando o saldo
   subiu (delta > 0).** `detectar_e_registrar_variacoes` grava em `variacao_estoque`
   as colunas `vendido_periodo` e `entrada` (chegou 100 e vendeu 30 no meio do
-  caminho → delta +70, entrada 100). Saldo parado ou em queda NUNCA é entrada: na
-  CAMDA a venda nem sempre baixa o estoque na hora (produto vendido fica armazenado
-  e sai depois) — "delta + vendido" com delta 0 inventou 8 entradas falsas em
+  caminho → delta +70, entrada 100). Saldo parado ou em queda NUNCA é entrada: o
+  saldo do relatório do TOTVS nem sempre já baixou a venda do mesmo período —
+  "delta + vendido" com delta 0 inventou 8 entradas falsas em
   05/12/2026. Saldo parado com venda grava linha `verificado` (só registro de
   venda, usado pelo aviso 🛒). Quem lê entrada usa `_SQL_ENTRADA`
-  (`CASE WHEN delta > 0 THEN COALESCE(entrada, delta) ELSE 0 END`). Espelho no camda-mcp: `sqlEntrada` em
+  (`CASE WHEN delta > 0 THEN COALESCE(entrada, delta) ELSE 0 END`).
+  Armazenado de cooperado NÃO é a causa nem faz parte deste estoque: fica na loja
+  70, sistema separado — nunca conte como estoque da CAMDA. Espelho no camda-mcp: `sqlEntrada` em
   `abas.ts` — mude os dois juntos. Saída sem venda continua em
   `checar_saidas_sem_venda`.
 - O vendido do período sai de `vendas_desde_upload_anterior`: `vendas_historico`

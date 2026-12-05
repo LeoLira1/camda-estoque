@@ -2522,8 +2522,8 @@ def _init_schema(conn):
         if ve_cols and "entrada" not in ve_cols:
             conn.execute("ALTER TABLE variacao_estoque ADD COLUMN entrada INTEGER")
         if ve_cols:
-            # 05/12/2026: venda que não baixou o saldo (produto vendido que fica
-            # armazenado) virou "entrada" falsa. Entrada só existe com delta > 0;
+            # 05/12/2026: venda que ainda não tinha baixado o saldo do relatório
+            # do TOTVS virou "entrada" falsa. Entrada só existe com delta > 0;
             # as linhas de saldo parado (delta 0) são só registro de venda.
             conn.execute(
                 "UPDATE variacao_estoque SET entrada = 0, "
@@ -3032,8 +3032,9 @@ _TOL_SAIDA_VENDA = 1
 # Entrada de uma linha de variacao_estoque: só quando o saldo SUBIU (delta > 0);
 # aí vale saldo novo − anterior + vendas do período (coluna `entrada`, gravada
 # por detectar_e_registrar_variacoes). Saldo parado ou em queda nunca é entrada:
-# na CAMDA a venda nem sempre baixa o estoque na hora (o produto vendido fica
-# armazenado e sai depois), e "delta + vendido" com delta ≤ 0 inventava entradas.
+# o saldo do relatório do TOTVS nem sempre já baixou a venda do mesmo período, e
+# "delta + vendido" com delta ≤ 0 inventava entradas. (Armazenado de cooperado é
+# a loja 70, sistema à parte: nunca entra neste estoque.)
 # Linhas antigas, sem a coluna, caem no delta. Espelho: sqlEntrada (camda-mcp).
 _SQL_ENTRADA = "(CASE WHEN delta > 0 THEN COALESCE(entrada, delta) ELSE 0 END)"
 
@@ -8228,8 +8229,8 @@ def vendas_desde_upload_anterior(conn, vendas_novas: dict, data_ref: str, antes_
 
 def _entrada_calc(delta: int, vendido) -> int:
     """Entrada = saldo novo − saldo anterior + vendas do período, SÓ quando o
-    saldo subiu. Saldo parado/em queda = 0 (a venda pode não ter baixado o
-    estoque: produto vendido que fica armazenado). vendido None = upload sem
+    saldo subiu. Saldo parado/em queda = 0 (o saldo do TOTVS pode ainda não
+    ter baixado a venda do período). vendido None = upload sem
     vendas (planilha só de estoque): vale o delta."""
     delta = int(delta)
     if delta <= 0:
