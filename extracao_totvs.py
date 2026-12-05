@@ -531,6 +531,17 @@ def _digitar_datas(nav: "Navegador", dia: date, diag: dict) -> bool:
         if (alvo.input_value() or "").strip() == texto:
             ok += 1
     diag["periodo_modo"] = f"De/Até digitados: {ok}/2"
+    # Digitar no "Até" abre um calendário por cima do botão Aplicar: fecha
+    # clicando num texto neutro do próprio filtro (o exemplo "sáb, 05 dez").
+    for sel in (".dateExamples", ".fromInput label.label", ".toInput label.label"):
+        alvo = page.locator(sel).first
+        try:
+            if alvo.count() and alvo.is_visible():
+                alvo.click(timeout=3_000)
+                break
+        except Exception:
+            continue
+    page.wait_for_timeout(400)
     return ok == 2
 
 
@@ -567,7 +578,11 @@ def selecionar_hoje(nav: "Navegador", dia: date, diag: dict) -> bool:
     nav.foto("filtro_data_preenchido")
     aplicar = nav.por_texto(RE_APLICAR, timeout_ms=3_000, papeis=["button"])
     if aplicar is not None:
-        aplicar.click()
+        try:
+            aplicar.click(timeout=5_000)
+        except Exception:  # algo por cima (calendário): clique direto no botão
+            diag["aplicar"] = "clique via JS"
+            aplicar.evaluate("el => el.click()")
     try:  # o relatório recarrega com o filtro novo
         page.wait_for_load_state("networkidle", timeout=60_000)
     except Exception:
