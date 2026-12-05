@@ -1,4 +1,4 @@
-# Extração automática do TOTVS Analytics → CAMDA Estoque → aviso no Telegram.
+# Extração automática do TOTVS Analytics → CAMDA Estoque → aviso no Telegram..
 # Script: extracao_totvs.py (o cabeçalho dele explica cada etapa).
 #
 # Agenda: de hora em hora, de segunda a sábado, das 7h30 às 19h30 de Brasília
