@@ -994,6 +994,9 @@ _PALAVRAS_CABECALHO = re.compile(
 # app_meta: quantos runs seguidos o relatório veio vazio (um por modo). O
 # primeiro vazio só vai pro log; do segundo em diante avisa no Telegram.
 META_VAZIO = {False: "totvs_vazio_seguidos", True: "totvs_estoque_vazio_seguidos"}
+# Exports por run quando o relatório vem vazio, e a pausa entre eles.
+TENTATIVAS_VAZIO = 3
+PAUSA_VAZIO_S = 60
 
 
 def _sem_tabela(xlsx: Path) -> bool:
@@ -1284,14 +1287,23 @@ def main() -> int:
             etapa = "extração"
             # Réplica local em dia; ler app_meta dela não gasta a cota do Turso.
             ultimo = ""  # o horário do TOTVS não decide mais (ver META_HASH)
-            try:
-                conteudo = exportar_xlsx(usuario, senha, agora_dt.date(), debug, ultimo, info,
-                                         estoque=args.estoque)
-            except SemNovidade as e:
-                log.info("TOTVS não atualizou desde o último upload (%s): nada a fazer", e)
-                return 0
             xlsx = AQUI / f".totvs_{agora_dt:%Y%m%d_%H%M}.xlsx"
-            xlsx.write_bytes(conteudo)
+            # O TOTVS às vezes devolve o relatório vazio (só o cabeçalho de
+            # filtros) e na tentativa seguinte vem normal: o usuário faz igual
+            # na mão. Até TENTATIVAS_VAZIO exports, com uma pausa entre eles.
+            for tentativa in range(1, TENTATIVAS_VAZIO + 1):
+                try:
+                    conteudo = exportar_xlsx(usuario, senha, agora_dt.date(), debug, ultimo, info,
+                                             estoque=args.estoque)
+                except SemNovidade as e:
+                    log.info("TOTVS não atualizou desde o último upload (%s): nada a fazer", e)
+                    return 0
+                xlsx.write_bytes(conteudo)
+                if tentativa == TENTATIVAS_VAZIO or not _sem_tabela(xlsx):
+                    break
+                log.info("relatório veio sem dados — nova tentativa em %d s (%d/%d)",
+                         PAUSA_VAZIO_S, tentativa + 1, TENTATIVAS_VAZIO)
+                time.sleep(PAUSA_VAZIO_S)
         etapa = "upload"
         chave_vazio = META_VAZIO[args.estoque]
         try:
