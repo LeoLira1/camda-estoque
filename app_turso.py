@@ -7327,7 +7327,11 @@ def parse_parcial_estoque(df_raw: pd.DataFrame) -> tuple:
     cod_vals = df[col_cod].tolist() if col_cod else [None] * len(df)
     nota_vals = df[col_nota].tolist() if col_nota else [None] * len(df)
 
-    records = []
+    # O relatório vertical (CAMDA - ESTOQUE COM CUSTO VERTICAL) agrupa por LOCAL
+    # (PADRAO, DANIFICADO…): o mesmo código vem em mais de uma linha e o saldo
+    # do produto é a SOMA delas (danificado também é estoque da CAMDA). A soma é
+    # feita no valor da planilha, antes do int().
+    por_codigo: dict = {}
     for produto_raw, raw_val, cod_raw, nota_raw_val in zip(prod_vals, qtd_vals, cod_vals, nota_vals):
         produto = str(produto_raw).strip()
         if not produto or produto.upper() in ("NAN", "NONE", "SUM", "ROLLUP", "TOTAL", "PRODUTO"):
@@ -7336,8 +7340,8 @@ def parse_parcial_estoque(df_raw: pd.DataFrame) -> tuple:
         try:
             if raw_val is None or pd.isna(raw_val):
                 continue
-            qtd_sistema = int(float(raw_val))
-            if qtd_sistema < 0:
+            qtd_val = float(raw_val)
+            if qtd_val < 0:
                 continue
         except (ValueError, TypeError):
             continue
@@ -7356,8 +7360,19 @@ def parse_parcial_estoque(df_raw: pd.DataFrame) -> tuple:
             if nv.upper() not in ("NAN", "NONE", "") and not _RE_ONLY_NUMBER.match(nv):
                 nota_raw = nv
 
+        item = por_codigo.get(codigo)
+        if item is None:
+            por_codigo[codigo] = {"produto": produto, "qtd": qtd_val, "nota": nota_raw}
+        else:
+            item["qtd"] += qtd_val
+            item["nota"] = item["nota"] or nota_raw
+
+    records = []
+    for codigo, item in por_codigo.items():
+        produto = item["produto"]
+        qtd_sistema = int(item["qtd"] + 1e-9)
         categoria = classify_product(produto)
-        qtd_fisica, diferenca, obs, status = parse_annotation(nota_raw, qtd_sistema)
+        qtd_fisica, diferenca, obs, status = parse_annotation(item["nota"], qtd_sistema)
 
         records.append({
             "codigo": codigo,

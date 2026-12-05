@@ -234,8 +234,11 @@ antemão em vez de redescobri-las:
   disparou sozinho), o plano B é o cron-job.org chamando `POST /repos/LeoLira1/
   camda-estoque/actions/workflows/extracao_estoque.yml/dispatches` (`{"ref":"main"}`)
   com token fine-grained do usuário (só este repo, Actions: write) — o token fica só no
-  cron-job.org. Limites herdados do parser do app: quantidade vira `int` (49,59 m → 49)
-  e código repetido em dois LOCAL fica com a ÚLTIMA linha (não soma). Teste local:
+  cron-job.org. A planilha (aba 1; a aba 2 é a data de atualização, fora do hash) vem
+  só da filial CAMDA-QUIRINOPOLIS e agrupada por LOCAL (PADRAO, DANIFICADO): o
+  `parse_parcial_estoque` SOMA as linhas do mesmo código (danificado é estoque) — vale
+  para o upload manual também. Quantidade vira `int` depois da soma (49,59 m → 49),
+  igual ao parser de vendas: mudar só um dos dois faria o saldo oscilar. Teste local:
   `python extracao_totvs.py --estoque --xlsx a.xlsx --sem-telegram` (num
   `camda_local.db` novo, crie antes a `inventario_cicli` com
   `inventario_ciclico_tab._ensure_inventario_cicli`: quem cria é a aba).
