@@ -114,6 +114,9 @@ RE_BOTAO_CONFIRMAR = re.compile(r"^\s*(exportar|export|baixar|download|confirmar
 
 # Requisições de export do GoodData (relatório, dashboard clássico e AFM).
 RE_URL_EXPORT = re.compile(r"/gdc/.*(export|execute/raw)", re.I)
+# O que é interceptado para trocar a data: o export e o executionContext que o
+# dashboard clássico cria antes do export (é ele que leva os filtros).
+RE_URL_FILTROS = re.compile(r"/gdc/.*(export|execute/raw|executionContexts)", re.I)
 
 # Filtro PERÍODO na tela: o botão mostra a data ("4 Dez 2026").
 MESES_PT = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
@@ -503,6 +506,33 @@ def periodo_e_hoje(texto: str, dia: date) -> bool:
     return texto == f"{dia.day} {MESES_PT[dia.month - 1]} {dia.year}" or bool(RE_HOJE.match(texto))
 
 
+def _digitar_datas(nav: "Navegador", dia: date, diag: dict) -> bool:
+    """Filtro do TOTVS (calendário com "De:"/"Até:"): digita a data tecla a
+    tecla (fill() não dispara os eventos do YUI) e sai do campo com Tab."""
+    page = nav.page
+    texto = dia.strftime("%d/%m/%Y")
+    ok = 0
+    for sel in (".fromInput input", ".toInput input"):
+        campo = page.locator(sel)
+        n = campo.count()
+        alvo = None
+        for i in range(n):
+            if campo.nth(i).is_visible():
+                alvo = campo.nth(i)
+        if alvo is None:
+            continue
+        alvo.click(click_count=3)
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        page.keyboard.type(texto, delay=60)
+        page.keyboard.press("Tab")
+        page.wait_for_timeout(400)
+        if (alvo.input_value() or "").strip() == texto:
+            ok += 1
+    diag["periodo_modo"] = f"De/Até digitados: {ok}/2"
+    return ok == 2
+
+
 def selecionar_hoje(nav: "Navegador", dia: date, diag: dict) -> bool:
     """Troca o filtro PERÍODO para o dia de hoje SÓ COM CLIQUES (o widget de data
     do GoodData ignora fill/type): abre o filtro, vai na aba de período variável
@@ -522,14 +552,18 @@ def selecionar_hoje(nav: "Navegador", dia: date, diag: dict) -> bool:
     if aba is not None:
         aba.click()
         page.wait_for_timeout(800)
-    opcao = nav.por_texto(RE_HOJE, timeout_ms=5_000, papeis=["option", "menuitem", "listitem", "button", "link", "radio"])
-    nav.foto("filtro_data_opcoes")
-    if opcao is None:
-        diag["periodo_erro"] = "opção 'Hoje' não apareceu no filtro de data"
+    opcao = nav.por_texto(RE_HOJE, timeout_ms=5_000 if aba is not None else 1_500,
+                          papeis=["option", "menuitem", "listitem", "button", "link", "radio"])
+    if opcao is not None:
+        opcao.click()
+        diag["periodo_modo"] = "Hoje"
+    elif not _digitar_datas(nav, dia, diag):
+        nav.foto("filtro_data_opcoes")
+        diag.setdefault("periodo_erro", "nem 'Hoje' nem os campos De/Até no filtro de data")
         page.keyboard.press("Escape")
         return False
-    opcao.click()
     page.wait_for_timeout(500)
+    nav.foto("filtro_data_preenchido")
     aplicar = nav.por_texto(RE_APLICAR, timeout_ms=3_000, papeis=["button"])
     if aplicar is not None:
         aplicar.click()
@@ -689,7 +723,7 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
         page.on("response", ao_responder)
         try:
             login(nav, usuario, senha)
-            page.route(RE_URL_EXPORT, interceptar)
+            page.route(RE_URL_FILTROS, interceptar)
             page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=TIMEOUT_PAGINA_MS)
             try:
                 page.wait_for_load_state("networkidle", timeout=TIMEOUT_PAGINA_MS)
