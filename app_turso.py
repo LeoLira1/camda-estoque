@@ -2521,6 +2521,15 @@ def _init_schema(conn):
             conn.execute("ALTER TABLE variacao_estoque ADD COLUMN vendido_periodo INTEGER")
         if ve_cols and "entrada" not in ve_cols:
             conn.execute("ALTER TABLE variacao_estoque ADD COLUMN entrada INTEGER")
+        if ve_cols:
+            # 05/12/2026: venda que não baixou o saldo (produto vendido que fica
+            # armazenado) virou "entrada" falsa. Entrada só existe com delta > 0;
+            # as linhas de saldo parado (delta 0) são só registro de venda.
+            conn.execute(
+                "UPDATE variacao_estoque SET entrada = 0, "
+                "status = CASE WHEN delta = 0 THEN 'verificado' ELSE status END "
+                "WHERE delta <= 0 AND entrada > 0"
+            )
         conn.commit()
     except Exception:
         pass
@@ -3020,11 +3029,13 @@ def _dias_desde(data_str: str) -> int:
 # arredondamento e pequenas diferenças de corte entre os dois relatórios.
 _TOL_SAIDA_VENDA = 1
 
-# Entrada de uma linha de variacao_estoque: saldo novo − anterior + vendas do
-# período entre os dois uploads (coluna `entrada`, gravada por
-# detectar_e_registrar_variacoes). Linhas antigas, sem a coluna preenchida,
-# caem no delta > 0 de antes. Mesma expressão no camda-mcp (movimentacoes.ts).
-_SQL_ENTRADA = "COALESCE(entrada, CASE WHEN delta > 0 THEN delta ELSE 0 END)"
+# Entrada de uma linha de variacao_estoque: só quando o saldo SUBIU (delta > 0);
+# aí vale saldo novo − anterior + vendas do período (coluna `entrada`, gravada
+# por detectar_e_registrar_variacoes). Saldo parado ou em queda nunca é entrada:
+# na CAMDA a venda nem sempre baixa o estoque na hora (o produto vendido fica
+# armazenado e sai depois), e "delta + vendido" com delta ≤ 0 inventava entradas.
+# Linhas antigas, sem a coluna, caem no delta. Espelho: sqlEntrada (camda-mcp).
+_SQL_ENTRADA = "(CASE WHEN delta > 0 THEN COALESCE(entrada, delta) ELSE 0 END)"
 
 
 @st.cache_data(ttl=60)
@@ -8216,9 +8227,14 @@ def vendas_desde_upload_anterior(conn, vendas_novas: dict, data_ref: str, antes_
 
 
 def _entrada_calc(delta: int, vendido) -> int:
-    """Entrada = saldo novo − saldo anterior + vendas do período (nunca < 0).
-    vendido None = upload sem vendas (planilha só de estoque): vale o delta."""
-    return max(0, int(delta) + (int(vendido) if vendido is not None else 0))
+    """Entrada = saldo novo − saldo anterior + vendas do período, SÓ quando o
+    saldo subiu. Saldo parado/em queda = 0 (a venda pode não ter baixado o
+    estoque: produto vendido que fica armazenado). vendido None = upload sem
+    vendas (planilha só de estoque): vale o delta."""
+    delta = int(delta)
+    if delta <= 0:
+        return 0
+    return delta + (int(vendido) if vendido is not None else 0)
 
 
 def detectar_e_registrar_variacoes(records: list, conn, now: str, upload_id: int,
@@ -8237,9 +8253,11 @@ def detectar_e_registrar_variacoes(records: list, conn, now: str, upload_id: int
 
     `vendas_periodo` ({_codigo_key: un}, de vendas_desde_upload_anterior) é o
     que vendeu entre o upload anterior e este. Com ele cada linha grava
-    `vendido_periodo` e `entrada` = delta + vendido (>= 0): chegou 100 e
-    vendeu 30 no meio do caminho → delta +70, entrada 100. Chegou 20 e vendeu
-    30 → delta −10, entrada 20 (a linha é gravada mesmo com delta 0).
+    `vendido_periodo` e `entrada` = delta + vendido quando o saldo subiu: chegou
+    100 e vendeu 30 no meio do caminho → delta +70, entrada 100. Saldo parado ou
+    em queda → entrada 0 (venda que não baixou o estoque não é entrada). Com
+    saldo parado e venda no período a linha é gravada como 'verificado' (só
+    registro de venda: o aviso do Telegram lista o que vendeu).
     None = upload sem vendas: vendido_periodo NULL e entrada = max(delta, 0).
     """
     if estado_atual is None:
@@ -8258,10 +8276,11 @@ def detectar_e_registrar_variacoes(records: list, conn, now: str, upload_id: int
         delta = qtd_nova - qtd_ant
         vend = _vend(cod)
         entrada = _entrada_calc(delta, vend)
-        if delta == 0 and entrada == 0:
+        if delta == 0 and not vend:
             return
         variacoes.append((
-            cod, produto, qtd_ant, qtd_nova, delta, now, upload_id, "pendente",
+            cod, produto, qtd_ant, qtd_nova, delta, now, upload_id,
+            "pendente" if delta != 0 else "verificado",
             vend, entrada,
         ))
 
