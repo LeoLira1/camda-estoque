@@ -236,11 +236,61 @@ def carregar_app() -> dict:
     return ns
 
 
+_RE_URL_TURSO = re.compile(r"(?:libsql|https?|wss?)://[^\s\"'`]+", re.I)
+
+
+def _limpar_valor(nome: str, valor: str) -> str:
+    """Tira espaço, quebra de linha, aspas e um `NOME = ` colado do TOML."""
+    v = (valor or "").strip().strip("\ufeff").strip()
+    m = re.match(rf"^{nome}\s*[=:]\s*", v, re.I)
+    if m:
+        v = v[m.end():].strip()
+    while len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'`":
+        v = v[1:-1].strip()
+    return v
+
+
+def sanear_credenciais_turso() -> None:
+    """Corrige os secrets do Turso em os.environ antes de o app ler.
+
+    Secret colado do secrets.toml costuma vir com aspas, espaço ou quebra de
+    linha no fim, e o libsql entra em pânico (`InvalidUri(InvalidUriChar)`).
+    O log só diz o que foi corrigido — nunca o valor (repositório público).
+    """
+    bruto = os.environ.get("TURSO_DATABASE_URL", "")
+    if bruto:
+        url = _limpar_valor("TURSO_DATABASE_URL", bruto)
+        m = _RE_URL_TURSO.search(url)
+        if m:
+            url = m.group(0)
+        url = url.rstrip("/")
+        if "://" not in url and re.fullmatch(r"[\w.-]+\.[a-z]{2,}", url, re.I):
+            url = "libsql://" + url  # só o host, sem esquema
+        esquema = url.split("://", 1)[0].lower() if "://" in url else "(sem esquema)"
+        log.info("TURSO_DATABASE_URL: esquema %s, %d caracteres%s", esquema, len(url),
+                 " (corrigido: espaços/aspas/quebra de linha removidos)" if url != bruto else "")
+        if "://" not in url or any(c.isspace() for c in url):
+            raise ExtracaoErro("banco", "TURSO_DATABASE_URL inválido — deve ser libsql://….turso.io, sem aspas")
+        os.environ["TURSO_DATABASE_URL"] = url
+    tok = os.environ.get("TURSO_AUTH_TOKEN", "")
+    if tok:
+        limpo = re.sub(r"\s+", "", _limpar_valor("TURSO_AUTH_TOKEN", tok))
+        if limpo.lower().startswith("bearer"):
+            limpo = limpo[6:]
+        if limpo != tok:
+            log.info("TURSO_AUTH_TOKEN corrigido (espaços/aspas removidos)")
+        os.environ["TURSO_AUTH_TOKEN"] = limpo
+
+
 def _conectar(app: dict):
     """get_db() com 1 retry: réplica local corrompida/sem metadata é apagada."""
     try:
         return app["get_db"]()
-    except Exception as e:
+    except BaseException as e:
+        if type(e).__name__ == "PanicException" or "InvalidUri" in str(e):
+            raise ExtracaoErro("banco", "endereço do Turso inválido (confira o secret TURSO_DATABASE_URL)") from None
+        if not isinstance(e, Exception):
+            raise
         if "invalid local state" not in str(e) and "metadata" not in str(e):
             raise
         log.warning("réplica local inválida — apagando e baixando de novo")
@@ -869,6 +919,7 @@ def main() -> int:
     etapa = "início"
     try:
         etapa = "app"
+        sanear_credenciais_turso()
         app = carregar_app()
         if args.xlsx:
             xlsx = Path(args.xlsx)
