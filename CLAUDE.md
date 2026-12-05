@@ -210,8 +210,9 @@ antemão em vez de redescobri-las:
   `upload_parcial` recebe `data_ref` (a mesma data de `save_vendas_historico`) e
   roda ANTES dele. Zerados da planilha de vendas viram saída (como os ausentes).
 - `extracao_totvs.py` + `.github/workflows/extracao.yml`: de hora em hora (seg–sáb,
-  7h30–19h30; pula o upload se a "Última atualização" do TOTVS é a mesma do último, marca
-  `totvs_atualizado_em` em `app_meta`) exporta o dashboard do TOTVS Analytics, sobe como "Parcial (vendas)" com
+  7h30–19h30; pula o upload se a PLANILHA é igual à do último —
+  hash em `app_meta.totvs_planilha_hash`; o campo "Última atualização" do TOTVS não
+  acompanha a coluna de estoque e serve só de log) exporta o dashboard do TOTVS Analytics, sobe como "Parcial (vendas)" com
   `agora`/`data_ref` explícitos e avisa no Telegram (texto simples, uma linha curta por produto
   — o usuário lê na pulseira: "🛒 Vendeu 8 baldes · ROUNDUP…", "📥 Chegou…", "⚠️ Saiu sem venda…";
   a palavra vem na frente para não confundir venda com chegada). Ele carrega as funções do

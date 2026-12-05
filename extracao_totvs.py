@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import html
 import json
 import logging
@@ -197,7 +198,12 @@ NECESSARIAS = (
     "_registrar_alertas_1x_dia", "checar_saidas_sem_venda", "_bp_fmt_qtd",
     "_SQL_ENTRADA", "_TOL_SAIDA_VENDA", "_codigo_key", "_meta_get", "_meta_set",
 )
-META_ATUALIZADO = "totvs_atualizado_em"  # app_meta: "Última atualização" do último upload
+META_ATUALIZADO = "totvs_atualizado_em"  # app_meta: "Última atualização" do último upload (só log)
+# app_meta: impressão digital da planilha do último upload. O campo "Última
+# atualização" do TOTVS NÃO acompanha a coluna de estoque (em 05/12 o estoque
+# baixou com o campo parado em 10:55), então quem decide se há novidade é o
+# CONTEÚDO da planilha: dia + código, vendido e estoque de cada produto.
+META_HASH = "totvs_planilha_hash"
 
 
 def _inicio_dashboard(node) -> bool:
@@ -919,7 +925,16 @@ def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool,
     if dry_run:
         return {"agora": agora, "produtos": len(result)}
 
-    _conectar(app)
+    conn = _conectar(app)
+    linhas = sorted(
+        (str(r.get("codigo")), r.get("qtd_vendida"), r.get("qtd_sistema", r.get("qtd_estoque")))
+        for r in list(result) + list(zerados or [])
+    )
+    impressao = hashlib.sha256(json.dumps([data_ref, linhas], default=str).encode()).hexdigest()
+    if app["_meta_get"](conn, META_HASH) == impressao:  # réplica local: grátis
+        log.info("planilha igual à do último upload: nada a fazer")
+        return {"agora": agora, "produtos": len(result), "sem_novidade": True}
+
     ok_up, msg = app["upload_parcial"](
         result, zerados, do_sync=False, data_ref=data_ref, agora=agora,
     )
@@ -929,10 +944,11 @@ def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool,
         result, app["_GRUPO_MAP"], zerados, is_mestre=False,
         data_ref=data_ref, do_sync=False,
     )
+    conn = app["get_db"]()
+    app["_meta_set"](conn, META_HASH, impressao)
     if atualizado:
-        conn = app["get_db"]()
         app["_meta_set"](conn, META_ATUALIZADO, atualizado)
-        conn.commit()
+    conn.commit()
     try:
         app["sync_quantidades_from_estoque"](app["get_db"]())
     except Exception as e:
@@ -1073,7 +1089,7 @@ def main() -> int:
                 raise ExtracaoErro("config", "ANALYTICS_USER/ANALYTICS_PASS não configurados")
             etapa = "extração"
             # Réplica local em dia; ler app_meta dela não gasta a cota do Turso.
-            ultimo = app["_meta_get"](_conectar(app), META_ATUALIZADO)
+            ultimo = ""  # o horário do TOTVS não decide mais (ver META_HASH)
             try:
                 conteudo = exportar_xlsx(usuario, senha, agora_dt.date(), debug, ultimo, info)
             except SemNovidade as e:
@@ -1089,6 +1105,8 @@ def main() -> int:
                 xlsx.unlink(missing_ok=True)
         if args.dry_run:
             log.info("dry-run: %d produtos lidos, nada gravado", res["produtos"])
+            return 0
+        if res.get("sem_novidade"):
             return 0
         etapa = "resumo"
         vendidos, entradas, saidas = montar_resumo(app, res["agora"])
