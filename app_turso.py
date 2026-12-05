@@ -7692,7 +7692,7 @@ def detectar_ausentes_na_planilha(records: list, conn) -> list:
 
 
 def upload_parcial_estoque(records: list, do_sync: bool = True,
-                           zerar_ausentes: bool = False) -> tuple:
+                           zerar_ausentes: bool = False, agora: str = None) -> tuple:
     """Mini mestre — atualiza apenas quantidades dos produtos da planilha.
     Não mexe em vendas nem reposição.
 
@@ -7704,11 +7704,15 @@ def upload_parcial_estoque(records: list, do_sync: bool = True,
     dispara o alerta de possível transferência e a entrada na contagem) e sai
     do estoque_mestre. Quem liga isso é a confirmação explícita do usuário no
     upload, porque num recorte de verdade isso apagaria todo o resto.
+
+    agora: timestamp do upload ("YYYY-MM-DD HH:MM:SS", Brasília). Padrão:
+    datetime.now(). A extração do estoque vertical (extracao_totvs.py
+    --estoque) passa explícito.
     """
     try:
         _t0 = time.perf_counter()
         conn = get_db()
-        now = datetime.now(tz=_BRT).strftime("%Y-%m-%d %H:%M:%S")
+        now = agora or datetime.now(tz=_BRT).strftime("%Y-%m-%d %H:%M:%S")
 
         # Remover produtos ignorados antes de inserir no banco
         records = [r for r in records if not _is_produto_ignorado(r.get("produto", ""))]
@@ -7909,6 +7913,10 @@ def upload_parcial_estoque(records: list, do_sync: bool = True,
             )
         return (True, " · ".join(parts))
     except Exception as e:
+        try:  # conexão compartilhada: não deixa transação de escrita aberta
+            get_db().rollback()
+        except Exception:
+            pass
         return (False, f"❌ Erro: {_msg_erro_banco(e)}")
 
 

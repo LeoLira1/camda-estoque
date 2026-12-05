@@ -1,0 +1,85 @@
+# Extração diária do ESTOQUE VERTICAL do TOTVS Analytics → CAMDA Estoque.
+# Script: extracao_totvs.py --estoque (o cabeçalho dele explica cada etapa).
+#
+# Agenda: todo dia às 22h de Brasília (UTC-3 → 01h UTC do dia seguinte). A aba
+# "Estoque - Vertical" não tem filtro de data: sobe a última carga do TOTVS,
+# como "Parcial (estoque)" com baixa nos ausentes. Planilha igual à última =
+# nada a fazer. O GitHub só dispara agendamentos a partir do branch padrão e
+# pode atrasar ou pular em horário de pico; plano B: cron-job.org chamando
+# POST /repos/LeoLira1/camda-estoque/actions/workflows/extracao_estoque.yml/dispatches
+# com body {"ref":"main"} e um token fine-grained (só este repo, Actions: write).
+#
+# Secrets: os mesmos do extracao.yml (ANALYTICS_*, TELEGRAM_*, TURSO_*).
+# O repositório é público: o script só loga contagens.
+name: Extração TOTVS — estoque vertical
+
+on:
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: "Salvar prints da tela como artefato (ATENÇÃO: repo público — quem tem conta no GitHub consegue baixar)"
+        type: boolean
+        default: false
+
+# MESMO grupo da extração de vendas: dois uploads ao mesmo tempo no mesmo
+# banco confundiriam o "upload anterior" da conta de entradas.
+concurrency:
+  group: extracao-totvs
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  estoque:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Dependências Python
+        run: |
+          pip install -r requirements.txt
+          pip install playwright
+
+      - name: Dependências do Chromium (sistema)
+        run: playwright install-deps chromium
+
+      - name: Chromium
+        run: playwright install chromium
+
+      - name: Réplica do banco (cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            camda_local.db
+            camda_local.db-*
+          key: replica-turso-${{ github.run_id }}
+          restore-keys: replica-turso-
+
+      - name: Extrair estoque vertical, subir e avisar
+        env:
+          ANALYTICS_USER: ${{ secrets.ANALYTICS_USER }}
+          ANALYTICS_PASS: ${{ secrets.ANALYTICS_PASS }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          EXTRACAO_DEBUG: ${{ inputs.debug && '1' || '' }}
+        run: python extracao_totvs.py --estoque
+
+      - name: Prints da tela (só com debug)
+        if: always() && inputs.debug
+        uses: actions/upload-artifact@v4
+        with:
+          name: extracao-estoque-debug-${{ github.run_id }}
+          path: extracao_debug/
+          retention-days: 3
+          if-no-files-found: ignore
