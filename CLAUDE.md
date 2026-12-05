@@ -222,7 +222,9 @@ antemão em vez de redescobri-las:
   --sem-telegram` (sem credenciais do Turso, vai para o `camda_local.db`).
 - **Relatório vazio não é erro.** Às vezes o TOTVS devolve o export só com o
   cabeçalho de filtros, sem a tabela (05/12 16h30, entre dois exports normais).
-  Sem célula "Produto" na 1ª aba = `RelatorioVazio`: não grava nada, e só avisa no
+  O próprio usuário vê isso na tela e resolve tentando de novo, então o run exporta
+  até `TENTATIVAS_VAZIO` (3) vezes, com `PAUSA_VAZIO_S` (60 s) entre elas.
+  Vazio mesmo assim (sem célula "Produto" na 1ª aba) = `RelatorioVazio`: não grava nada, e só avisa no
   Telegram do 2º vazio seguido em diante (contador em `app_meta.totvs_vazio_seguidos`
   / `totvs_estoque_vazio_seguidos`, zerado no próximo export com dados).
 - **Disparo:** o cron do GitHub é irregular (só disparou pela 1ª vez em 05/12 15h52).
