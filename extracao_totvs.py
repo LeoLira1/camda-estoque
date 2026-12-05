@@ -430,14 +430,68 @@ def _baixar_resultado(page, uri: str) -> bytes | None:
     return None
 
 
-def periodo_na_tela(page, dia: date) -> bool:
-    """O filtro de data do dashboard já mostra o dia (botão com título "4 Dez 2026")."""
-    texto = f"{dia.day} {MESES_PT[dia.month - 1]} {dia.year}"
+SEL_FILTRO_DATA = ".yui3-c-filterdashboardwidget.s-filter-time button.description"
+RE_HOJE = re.compile(r"^\s*(hoje|today|este dia|this day|dia atual|current day)\s*$", re.I)
+RE_ABA_VARIAVEL = re.compile(r"^\s*(vari[aá]vel|flutuante|floating|relativ\w*)\s*$", re.I)
+RE_APLICAR = re.compile(r"^\s*(aplicar|apply|ok)\s*$", re.I)
+
+
+def periodo_na_tela(page, dia: date) -> str:
+    """Texto do filtro de data (PERÍODO) do dashboard, ou '' se não achou."""
     try:
-        loc = page.locator(f"button[title='{texto}']")
-        return any(loc.nth(i).is_visible() for i in range(loc.count()))
+        loc = page.locator(SEL_FILTRO_DATA)
+        for i in range(loc.count()):
+            if loc.nth(i).is_visible():
+                return (loc.nth(i).get_attribute("title") or loc.nth(i).inner_text() or "").strip()
     except Exception:
+        pass
+    return ""
+
+
+def periodo_e_hoje(texto: str, dia: date) -> bool:
+    """'4 Dez 2026' (o dia), ou um período relativo 'Hoje'/'This day'."""
+    return texto == f"{dia.day} {MESES_PT[dia.month - 1]} {dia.year}" or bool(RE_HOJE.match(texto))
+
+
+def selecionar_hoje(nav: "Navegador", dia: date, diag: dict) -> bool:
+    """Troca o filtro PERÍODO para o dia de hoje SÓ COM CLIQUES (o widget de data
+    do GoodData ignora fill/type): abre o filtro, vai na aba de período variável
+    e escolhe "Hoje" — relativo, então serve para qualquer dia — e aplica.
+    Devolve True se a tela passou a mostrar hoje."""
+    page = nav.page
+    antes = periodo_na_tela(page, dia)
+    diag["periodo_antes"] = antes
+    botao = nav.visivel([SEL_FILTRO_DATA], timeout_ms=5_000)
+    if botao is None:
+        diag["periodo_erro"] = "filtro de data não encontrado na tela"
         return False
+    botao.click()
+    page.wait_for_timeout(1500)
+    nav.foto("filtro_data_aberto")
+    aba = nav.por_texto(RE_ABA_VARIAVEL, timeout_ms=3_000, papeis=["tab", "button", "link"])
+    if aba is not None:
+        aba.click()
+        page.wait_for_timeout(800)
+    opcao = nav.por_texto(RE_HOJE, timeout_ms=5_000, papeis=["option", "menuitem", "listitem", "button", "link", "radio"])
+    nav.foto("filtro_data_opcoes")
+    if opcao is None:
+        diag["periodo_erro"] = "opção 'Hoje' não apareceu no filtro de data"
+        page.keyboard.press("Escape")
+        return False
+    opcao.click()
+    page.wait_for_timeout(500)
+    aplicar = nav.por_texto(RE_APLICAR, timeout_ms=3_000, papeis=["button"])
+    if aplicar is not None:
+        aplicar.click()
+    try:  # o relatório recarrega com o filtro novo
+        page.wait_for_load_state("networkidle", timeout=60_000)
+    except Exception:
+        pass
+    page.wait_for_timeout(3000)
+    depois = periodo_na_tela(page, dia)
+    diag["periodo_depois"] = depois
+    nav.foto("filtro_data_aplicado")
+    return periodo_e_hoje(depois, dia)
 
 
 _JS_MAIOR_RELATORIO = """(sel) => {
@@ -598,9 +652,23 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
                 raise ExtracaoErro("dashboard", "relatório não apareceu no dashboard")
             page.wait_for_timeout(3000)
             idx = page.evaluate(_JS_MAIOR_RELATORIO, SEL_RELATORIO)
-            periodo_ok = periodo_na_tela(page, dia)
-            diag["periodo_na_tela_e_hoje"] = periodo_ok
             nav.foto("dashboard")
+            # PERÍODO: o dashboard guarda a última data escolhida (amanhã ainda
+            # mostraria hoje). Se não é hoje, troca por cliques para "Hoje".
+            periodo_ok = periodo_e_hoje(periodo_na_tela(page, dia), dia)
+            if not periodo_ok:
+                periodo_ok = selecionar_hoje(nav, dia, diag)
+                idx = page.evaluate(_JS_MAIOR_RELATORIO, SEL_RELATORIO)
+            elif debug:  # só para aprender a tela do filtro: abre, fotografa e fecha
+                b = nav.visivel([SEL_FILTRO_DATA], timeout_ms=2_000)
+                if b is not None:
+                    b.click()
+                    page.wait_for_timeout(1500)
+                    nav.foto("filtro_data_aberto_so_olhar")
+                    page.keyboard.press("Escape")
+                    page.mouse.click(5, 600)  # clique fora fecha o overlay do YUI
+                    page.wait_for_timeout(800)
+            diag["periodo_na_tela_e_hoje"] = periodo_ok
             if idx < 0:
                 raise ExtracaoErro("dashboard", "relatório não apareceu no dashboard")
 
@@ -647,7 +715,7 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
             if not conteudo or conteudo[:2] != b"PK":
                 raise ExtracaoErro("export", "o arquivo baixado não é um XLSX")
             log.info("XLSX baixado: %d bytes; filtro de data trocado no export: %d; "
-                     "período da tela já era hoje: %s", len(conteudo), estado["reescritas"], periodo_ok)
+                     "PERÍODO da tela = hoje: %s", len(conteudo), estado["reescritas"], periodo_ok)
             return conteudo
         except PwTimeout as e:
             nav.foto("timeout")
