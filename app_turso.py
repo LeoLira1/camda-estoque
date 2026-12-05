@@ -6712,10 +6712,18 @@ def _bp_norm_coop(nome) -> str:
     return " ".join(p for p in palavras if p not in _BP_STOPWORDS)
 
 
+_RE_NAO_FRASCO = re.compile(
+    r"\b(PULVERIZADOR|SERINGA|BOMBA|REGADOR|GARRAFA|TERMICA|TÉRMICA|COSTAL|"
+    r"APLICADOR|DOSADOR|PISTOLA|BALDE PLASTICO|GALAO PLASTICO|CANECA)\b")
+
+
 def _bp_fmt_qtd(produto, qtd) -> str:
     """Quantidade na embalagem física: baldes (20L), galões (10L), caixas (5L x 4 / nXm)."""
     n = abs(int(qtd or 0))
     nome = str(produto or "").upper()
+    # Equipamento/seringa: o "1,5L"/"5ML" do nome é capacidade, não embalagem.
+    if _RE_NAO_FRASCO.search(nome):
+        return f"{n} un."
     m = re.search(r"(\d+)\s*X\s*(\d+(?:[.,]\d+)?)\s*(L|LT|KG|ML|G)\b", nome)
     if m and int(m.group(1)) > 1:
         por_cx = int(m.group(1))
