@@ -793,6 +793,11 @@ _JS_RELATORIO_POR_TITULO = """([sel, padrao]) => {
 }"""
 
 
+class RelatorioVazio(Exception):
+    """O export veio só com o cabeçalho de filtros, sem a tabela (em 05/12 às
+    16h30 o TOTVS devolveu assim uma vez, entre dois exports normais)."""
+
+
 class SemNovidade(Exception):
     """O TOTVS não atualizou os dados desde o último upload."""
 
@@ -986,6 +991,21 @@ _PALAVRAS_CABECALHO = re.compile(
     r"REGIONAL|FORNECEDOR|DATA|ROLLUP|TOTAL|SIG|VENDAS|UNIT|SALDO)", re.I)
 
 
+# app_meta: quantos runs seguidos o relatório veio vazio (um por modo). O
+# primeiro vazio só vai pro log; do segundo em diante avisa no Telegram.
+META_VAZIO = {False: "totvs_vazio_seguidos", True: "totvs_estoque_vazio_seguidos"}
+
+
+def _sem_tabela(xlsx: Path) -> bool:
+    """Nenhuma célula 'Produto' na 1ª aba = o relatório não trouxe a tabela."""
+    try:
+        import pandas as pd
+        df = pd.read_excel(xlsx, sheet_name=0, header=None)
+    except Exception:
+        return False
+    return not any(str(v).strip().upper() == "PRODUTO" for v in df.values.ravel())
+
+
 def _descrever_planilha(xlsx: Path) -> None:
     """Planilha não reconhecida: loga a ESTRUTURA (abas, tamanho, onde estão os
     cabeçalhos) sem nome de produto nem quantidade — o log é público."""
@@ -1015,6 +1035,8 @@ def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool,
     data_ref = agora_dt.date().isoformat()
     agora = agora_dt.strftime("%Y-%m-%d %H:%M:%S")
     ok, result, zerados = app["read_excel_to_records"](str(xlsx))
+    if not ok and _sem_tabela(xlsx):
+        raise RelatorioVazio()
     if not ok:
         _descrever_planilha(xlsx)
         raise ExtracaoErro("planilha", str(result)[:200])
@@ -1079,6 +1101,8 @@ def subir_estoque(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool) -> d
     except Exception as e:
         raise ExtracaoErro("planilha", f"planilha ilegível ({type(e).__name__})")
     ok, result = app["parse_parcial_estoque"](df_raw)
+    if not ok and _sem_tabela(xlsx):
+        raise RelatorioVazio()
     if not ok:
         _descrever_planilha(xlsx)
         raise ExtracaoErro("planilha", str(result)[:200])
@@ -1269,14 +1293,33 @@ def main() -> int:
             xlsx = AQUI / f".totvs_{agora_dt:%Y%m%d_%H%M}.xlsx"
             xlsx.write_bytes(conteudo)
         etapa = "upload"
+        chave_vazio = META_VAZIO[args.estoque]
         try:
             if args.estoque:
                 res = subir_estoque(app, xlsx, agora_dt, args.dry_run)
             else:
                 res = subir_planilha(app, xlsx, agora_dt, args.dry_run, info.get("atualizado", ""))
+        except RelatorioVazio:
+            if args.dry_run:
+                log.info("dry-run: relatório veio sem dados")
+                return 0
+            conn = _conectar(app)
+            n = int(app["_meta_get"](conn, chave_vazio) or 0) + 1
+            app["_meta_set"](conn, chave_vazio, str(n))
+            conn.commit()
+            log.warning("relatório veio sem dados (%dª vez seguida): nada foi gravado", n)
+            if n >= 2:
+                avisar(f"⚠️ <b>{titulo_falha}</b> (sem dados · {agora_dt:%d/%m %H:%M})\n"
+                       f"O TOTVS devolveu o relatório vazio {n} vezes seguidas.")
+            return 0
         finally:
             if not args.xlsx:
                 xlsx.unlink(missing_ok=True)
+        if not args.dry_run:  # export com dados: zera a contagem de vazios
+            conn = app["get_db"]()
+            if app["_meta_get"](conn, chave_vazio) not in ("", "0", None):
+                app["_meta_set"](conn, chave_vazio, "0")
+                conn.commit()
         if args.dry_run:
             log.info("dry-run: %d produtos lidos, nada gravado", res["produtos"])
             return 0

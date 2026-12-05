@@ -220,6 +220,16 @@ antemão em vez de redescobri-las:
   módulo): não renomeie `_wd_dash` nem as funções de `NECESSARIAS` sem ajustar o
   script. Teste do upload sem navegador: `python extracao_totvs.py --xlsx a.xlsx
   --sem-telegram` (sem credenciais do Turso, vai para o `camda_local.db`).
+- **Relatório vazio não é erro.** Às vezes o TOTVS devolve o export só com o
+  cabeçalho de filtros, sem a tabela (05/12 16h30, entre dois exports normais).
+  Sem célula "Produto" na 1ª aba = `RelatorioVazio`: não grava nada, e só avisa no
+  Telegram do 2º vazio seguido em diante (contador em `app_meta.totvs_vazio_seguidos`
+  / `totvs_estoque_vazio_seguidos`, zerado no próximo export com dados).
+- **Disparo:** o cron do GitHub é irregular (só disparou pela 1ª vez em 05/12 15h52).
+  Quem garante o horário é o cron-job.org (conta do usuário, token fine-grained só
+  com Actions: write neste repo), que chama `.../workflows/<arquivo>.yml/dispatches`
+  para os dois workflows. Rodar em dobro é inofensivo: `concurrency` enfileira e o
+  hash pula a planilha repetida.
 - **Estoque vertical (`--estoque`, `.github/workflows/extracao_estoque.yml`, todo dia
   22h BRT = cron `0 1 * * *`).** Dashboard "06.2.CAMDA BI - Estoque", aba "Estoque -
   Vertical", achados pelo TÍTULO na API de metadados (`url_aba_estoque`; o relatório
