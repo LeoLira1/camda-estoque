@@ -689,12 +689,15 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
         estado["exports"] += 1
         if debug:
             estado["corpos"].append({"url": request.url, "antes": corpo})
+        antes = json.dumps(corpo, sort_keys=True)
         n = aplicar_dia(corpo, dia_iso)
-        estado["reescritas"] += n
+        estado["reescritas"] += n  # data garantida (trocada ou já era o dia)
         if debug:
             estado["corpos"][-1]["depois"] = corpo
-        if n:
-            return route.continue_(post_data=json.dumps(corpo))
+        # Só reenvia o corpo se a data mudou de fato: senão a requisição vai
+        # byte a byte como o TOTVS montou.
+        if n and json.dumps(corpo, sort_keys=True) != antes:
+            return route.continue_(post_data=json.dumps(corpo, ensure_ascii=False))
         return route.continue_()
 
     def ao_responder(resp):
@@ -822,11 +825,41 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
 # Upload + resumo
 # ══════════════════════════════════════════════════════════════════════════════
 
+_PALAVRAS_CABECALHO = re.compile(
+    r"^(GRUPO|PRODUTO|QTDD|QTD|QUANT|VENDID|ESTOQUE|CUSTO|C[OÓ]DIGO|DESCRI|FILIAL|PER[IÍ]ODO|"
+    r"REGIONAL|FORNECEDOR|DATA|ROLLUP|TOTAL|SIG|VENDAS|UNIT|SALDO)", re.I)
+
+
+def _descrever_planilha(xlsx: Path) -> None:
+    """Planilha não reconhecida: loga a ESTRUTURA (abas, tamanho, onde estão os
+    cabeçalhos) sem nome de produto nem quantidade — o log é público."""
+    try:
+        import pandas as pd
+        abas = pd.read_excel(xlsx, sheet_name=None, header=None)
+    except Exception as e:
+        log.error("planilha ilegível (%d bytes): %s", xlsx.stat().st_size, type(e).__name__)
+        return
+    for nome, df in abas.items():
+        log.info("aba %r: %d linhas x %d colunas", str(nome)[:30], df.shape[0], df.shape[1])
+        for i in range(min(len(df), 15)):
+            celulas = []
+            for v in df.iloc[i].tolist():
+                if v is None or (isinstance(v, float) and v != v):
+                    celulas.append("·")
+                elif isinstance(v, (int, float)):
+                    celulas.append("N")
+                else:
+                    t = str(v).strip()
+                    celulas.append(repr(t[:30]) if _PALAVRAS_CABECALHO.match(t) else "T")
+            log.info("  linha %2d: %s", i, " | ".join(celulas))
+
+
 def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool) -> dict:
     data_ref = agora_dt.date().isoformat()
     agora = agora_dt.strftime("%Y-%m-%d %H:%M:%S")
     ok, result, zerados = app["read_excel_to_records"](str(xlsx))
     if not ok:
+        _descrever_planilha(xlsx)
         raise ExtracaoErro("planilha", str(result)[:200])
     if not result:
         raise ExtracaoErro("planilha", "planilha vazia")
