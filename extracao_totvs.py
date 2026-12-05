@@ -100,26 +100,23 @@ SEL_LOGIN_ENVIAR = [
     "button:has-text('Sign in')", "button:has-text('Log in')",
     "button:has-text('Continuar')", "button:has-text('Próximo')", "button:has-text('Next')",
 ]
-# Relatório dentro do dashboard (o menu de opções só aparece no hover).
-SEL_RELATORIO = [
-    ".yui3-c-reportdashboardwidget", "[class*='reportDashboardWidget']",
-    "[class*='c-reportDashboardWidget']", "[class*='reportWidget']",
-    "[class*='report-widget']", ".s-dashboard-report", "[class*='dashboardReport']",
-]
-# Botão que abre o menu do relatório.
-SEL_MENU_RELATORIO = [
-    "[class*='s-btn-options']", "[class*='options']", "[title*='Opç']",
-    "[title*='Option']", "[class*='download']", "[class*='export']",
-    "[title*='Download']", "[title*='Baixar']", "[title*='Export']",
-]
+# Relatórios do dashboard clássico (YUI). Vale o MAIOR visível: há relatórios
+# pequenos na tela (ex.: "#d Data de última atualização do GoodData", 120×50).
+SEL_RELATORIO = ".yui3-c-reportdashboardwidget"
+# Botão "Exportar" (engrenagem) do dashboard, no topo à direita.
+SEL_EXPORTAR_DASHBOARD = ["button.s-actionsButton", "button[title='Exportar']", "button[title='Export']"]
+# Texto/classe/título de um botão que abre o menu do relatório (aparece no hover).
+RE_BOTAO_MENU = re.compile(
+    r"op[cç][aã]o|option|export|download|baixar|menu|more|mais|config|gear|dropdown|ellipsis", re.I)
 RE_ITEM_XLSX = re.compile(r"xlsx", re.I)
 RE_ITEM_DOWNLOAD = re.compile(r"^\s*(download|baixar|exportar|export)\b", re.I)
 RE_BOTAO_CONFIRMAR = re.compile(r"^\s*(exportar|export|baixar|download|confirmar|ok)\s*$", re.I)
 
-# Requisições de export do GoodData (dashboard clássico e AFM).
-RE_URL_EXPORT = re.compile(
-    r"/gdc/(exporter/|app/projects/[^/]+/(execute/raw|executeAfm/export))"
-)
+# Requisições de export do GoodData (relatório, dashboard clássico e AFM).
+RE_URL_EXPORT = re.compile(r"/gdc/.*(export|execute/raw)", re.I)
+
+# Filtro PERÍODO na tela: o botão mostra a data ("4 Dez 2026").
+MESES_PT = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
 
 log = logging.getLogger("extracao")
 
@@ -433,12 +430,116 @@ def _baixar_resultado(page, uri: str) -> bytes | None:
     return None
 
 
+def periodo_na_tela(page, dia: date) -> bool:
+    """O filtro de data do dashboard já mostra o dia (botão com título "4 Dez 2026")."""
+    texto = f"{dia.day} {MESES_PT[dia.month - 1]} {dia.year}"
+    try:
+        loc = page.locator(f"button[title='{texto}']")
+        return any(loc.nth(i).is_visible() for i in range(loc.count()))
+    except Exception:
+        return False
+
+
+_JS_MAIOR_RELATORIO = """(sel) => {
+  let melhor = -1, area = 0;
+  document.querySelectorAll(sel).forEach((el, i) => {
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height > area && el.offsetParent !== null) { area = r.width * r.height; melhor = i; }
+  });
+  return melhor;
+}"""
+
+# Elementos clicáveis visíveis dentro do retângulo do relatório (os ícones do
+# hover). Marca cada um com data-cx para o Playwright clicar depois.
+_JS_CLICAVEIS = """([sel, idx]) => {
+  const w = document.querySelectorAll(sel)[idx];
+  if (!w) return [];
+  const R = w.getBoundingClientRect();
+  const out = [];
+  document.querySelectorAll('[data-cx]').forEach(e => e.removeAttribute('data-cx'));
+  document.querySelectorAll('button, a, [role=button], [title], [class*=btn], [class*=icon], [class*=menu]').forEach(e => {
+    const r = e.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    if (r.left < R.left - 5 || r.right > R.right + 5 || r.top < R.top - 40 || r.top > R.top + 80) return;
+    const st = getComputedStyle(e);
+    if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') return;
+    const cls = (e.className && e.className.baseVal !== undefined) ? e.className.baseVal : (e.className || '');
+    if (/reportLink|reportLabel|cell|grid|sort|resize|captionWrapper/.test(cls)) return;
+    if (e.tagName === 'A' && e.getAttribute('href') && !e.getAttribute('href').startsWith('#')) return;
+    e.setAttribute('data-cx', String(out.length));
+    out.push({tag: e.tagName, cls: String(cls).slice(0, 120), title: e.getAttribute('title') || '',
+              text: (e.innerText || '').trim().slice(0, 40), x: Math.round(r.left), y: Math.round(r.top)});
+  });
+  return out;
+}"""
+
+
+def _achar_xlsx(nav: Navegador):
+    """Depois de abrir um menu: a opção XLSX (direto ou dentro de Download/Exportar)."""
+    item = nav.por_texto(RE_ITEM_XLSX, timeout_ms=5_000)
+    if item is None:
+        sub = nav.por_texto(RE_ITEM_DOWNLOAD, timeout_ms=3_000)
+        if sub is not None:
+            sub.hover()
+            try:
+                sub.click()
+            except Exception:
+                pass
+            item = nav.por_texto(RE_ITEM_XLSX, timeout_ms=8_000)
+    return item
+
+
+def menu_do_relatorio(nav: Navegador, idx: int, diag: dict):
+    """Hover no maior relatório e tenta os ícones que aparecem nele."""
+    page = nav.page
+    rel = page.locator(SEL_RELATORIO).nth(idx)
+    rel.scroll_into_view_if_needed()
+    box = rel.bounding_box()
+    if box:  # hover no topo (barra do título) e no meio
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + 15)
+        page.wait_for_timeout(800)
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.wait_for_timeout(800)
+    cands = page.evaluate(_JS_CLICAVEIS, [SEL_RELATORIO, idx])
+    diag["clicaveis_no_relatorio"] = cands
+    nav.foto("hover_relatorio")
+    provaveis = [c for c in cands if RE_BOTAO_MENU.search(f"{c['cls']} {c['title']} {c['text']}")]
+    for i, c in enumerate(cands):
+        if c not in provaveis:
+            continue
+        try:
+            page.locator(f"[data-cx='{i}']").first.click(timeout=5_000)
+        except Exception:
+            continue
+        item = _achar_xlsx(nav)
+        if item is not None:
+            diag["menu_usado"] = f"relatório: {c}"
+            return item
+        page.keyboard.press("Escape")
+    return None
+
+
+def menu_do_dashboard(nav: Navegador, diag: dict):
+    """Botão "Exportar" (engrenagem) do dashboard → XLSX."""
+    botao = nav.visivel(SEL_EXPORTAR_DASHBOARD, timeout_ms=5_000)
+    if botao is None:
+        return None
+    botao.click()
+    nav.page.wait_for_timeout(1000)
+    nav.foto("menu_dashboard")
+    item = _achar_xlsx(nav)
+    if item is not None:
+        diag["menu_usado"] = "dashboard: Exportar"
+    return item
+
+
 def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
     from playwright.sync_api import TimeoutError as PwTimeout
     from playwright.sync_api import sync_playwright
 
     dia_iso = dia.isoformat()
     estado = {"reescritas": 0, "exports": 0, "uri": None, "download": None, "corpos": []}
+    diag: dict = {"posts": []}
 
     def interceptar(route, request):
         if request.method != "POST":
@@ -459,6 +560,8 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
         return route.continue_()
 
     def ao_responder(resp):
+        if debug and resp.request.method == "POST" and "/gdc/" in resp.url:
+            diag["posts"].append(f"{resp.status} {resp.url.split('?')[0]}")
         if RE_URL_EXPORT.search(resp.url) and resp.request.method == "POST":
             try:
                 dados = resp.json()
@@ -488,28 +591,24 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
                 page.wait_for_load_state("networkidle", timeout=TIMEOUT_PAGINA_MS)
             except PwTimeout:
                 pass  # o dashboard às vezes mantém polling aberto
-            relatorio = nav.visivel(SEL_RELATORIO, timeout_ms=60_000)
+            try:
+                page.locator(SEL_RELATORIO).first.wait_for(state="visible", timeout=60_000)
+            except PwTimeout:
+                nav.foto("dashboard")
+                raise ExtracaoErro("dashboard", "relatório não apareceu no dashboard")
+            page.wait_for_timeout(3000)
+            idx = page.evaluate(_JS_MAIOR_RELATORIO, SEL_RELATORIO)
+            periodo_ok = periodo_na_tela(page, dia)
+            diag["periodo_na_tela_e_hoje"] = periodo_ok
             nav.foto("dashboard")
-            if relatorio is None:
+            if idx < 0:
                 raise ExtracaoErro("dashboard", "relatório não apareceu no dashboard")
 
-            # Menu do relatório (aparece no hover) → XLSX → confirmar o modal.
-            relatorio.hover()
-            botao_menu = nav.visivel(SEL_MENU_RELATORIO, dentro=relatorio, timeout_ms=10_000) \
-                or nav.visivel(SEL_MENU_RELATORIO, timeout_ms=5_000)
-            if botao_menu is None:
-                raise ExtracaoErro("export", "botão de opções do relatório não encontrado")
-            botao_menu.click()
-            item = nav.por_texto(RE_ITEM_XLSX, timeout_ms=5_000)
-            if item is None:  # submenu "Download/Exportar" antes do formato
-                sub = nav.por_texto(RE_ITEM_DOWNLOAD, timeout_ms=5_000)
-                if sub is not None:
-                    sub.hover()
-                    sub.click()
-                item = nav.por_texto(RE_ITEM_XLSX, timeout_ms=10_000)
+            # Menu do relatório (hover) → XLSX; senão o "Exportar" do dashboard.
+            item = menu_do_relatorio(nav, idx, diag) or menu_do_dashboard(nav, diag)
             nav.foto("menu")
             if item is None:
-                raise ExtracaoErro("export", "opção XLSX não encontrada no menu do relatório")
+                raise ExtracaoErro("export", "opção XLSX não encontrada (nem no relatório nem no Exportar do dashboard)")
             item.click()
             confirmar = nav.por_texto(RE_BOTAO_CONFIRMAR, timeout_ms=15_000, papeis=["button"])
             nav.foto("modal")
@@ -529,10 +628,12 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
                 page.wait_for_timeout(1000)
             nav.foto("depois_export")
 
-            if estado["exports"] and not estado["reescritas"]:
+            # Data garantida por um dos dois: o filtro do corpo do export foi
+            # trocado para hoje, ou o filtro PERÍODO da tela já mostrava hoje.
+            if not estado["reescritas"] and not periodo_ok:
                 raise ExtracaoErro(
-                    "filtro", "a requisição de export não trouxe filtro de data — "
-                    "nada foi enviado ao estoque (rode com debug para ver o corpo)",
+                    "filtro", "não consegui garantir o filtro de data de hoje no export — "
+                    "nada foi enviado ao estoque",
                 )
             if estado["download"] is not None:
                 destino = DEBUG_DIR.parent / ".extracao_tmp.xlsx"
@@ -543,12 +644,10 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
                 conteudo = _baixar_resultado(page, estado["uri"])
             else:
                 raise ExtracaoErro("export", "o export não começou (nenhuma requisição de export)")
-            if not estado["reescritas"]:
-                raise ExtracaoErro("filtro", "não consegui aplicar o filtro de data no export")
             if not conteudo or conteudo[:2] != b"PK":
                 raise ExtracaoErro("export", "o arquivo baixado não é um XLSX")
-            log.info("XLSX baixado: %d bytes, %d filtro(s) de data trocado(s) para %s",
-                     len(conteudo), estado["reescritas"], dia_iso)
+            log.info("XLSX baixado: %d bytes; filtro de data trocado no export: %d; "
+                     "período da tela já era hoje: %s", len(conteudo), estado["reescritas"], periodo_ok)
             return conteudo
         except PwTimeout as e:
             nav.foto("timeout")
@@ -557,10 +656,12 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
             nav.foto("erro")
             raise
         finally:
-            if debug and estado["corpos"]:
+            if debug:
                 DEBUG_DIR.mkdir(exist_ok=True)
                 (DEBUG_DIR / "export_requests.json").write_text(
                     json.dumps(estado["corpos"], ensure_ascii=False, indent=1), encoding="utf-8")
+                (DEBUG_DIR / "diagnostico.json").write_text(
+                    json.dumps(diag, ensure_ascii=False, indent=1), encoding="utf-8")
             ctx.close()
             browser.close()
 
