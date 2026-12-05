@@ -837,7 +837,7 @@ def _descrever_planilha(xlsx: Path) -> None:
         import pandas as pd
         abas = pd.read_excel(xlsx, sheet_name=None, header=None)
     except Exception as e:
-        log.error("planilha ilegível (%d bytes): %s", xlsx.stat().st_size, type(e).__name__)
+        log.error("planilha ilegível: %s", type(e).__name__)
         return
     for nome, df in abas.items():
         log.info("aba %r: %d linhas x %d colunas", str(nome)[:30], df.shape[0], df.shape[1])
@@ -902,7 +902,7 @@ def _nome(produto: str) -> str:
 
 
 def montar_resumo(app: dict, agora: str) -> tuple:
-    """(entradas, saídas sem venda) deste upload."""
+    """(vendidos, entradas, saídas sem venda) deste upload."""
     conn = app["get_db"]()
     expr = app["_SQL_ENTRADA"]
     linhas = conn.execute(
@@ -935,33 +935,58 @@ def montar_resumo(app: dict, agora: str) -> tuple:
         if d < 0 and sem_venda > tol and (key(c), agora[:10]) in suspeitos:
             saidas.append({"codigo": c, "produto": p, "de": int(a or 0), "para": int(b or 0),
                            "saiu": -d, "vendido": v, "sem_venda": sem_venda})
-    return entradas, saidas
+    # Vendido desde a extração anterior (toda linha com venda no período é
+    # gravada: a venda mexe no saldo ou, se compensada por entrada, gera entrada).
+    vendidos = sorted(
+        ({"codigo": c, "produto": p, "vendido": int(v or 0)}
+         for c, p, a, b, d, v, e in linhas if int(v or 0) > 0),
+        key=lambda x: -x["vendido"],
+    )
+    return vendidos, entradas, saidas
 
 
-def formatar_mensagem(app: dict, agora: str, entradas: list, saidas: list) -> str:
-    fmt = app["_bp_fmt_qtd"]
-    esc = html.escape
-    dt = datetime.strptime(agora, "%Y-%m-%d %H:%M:%S")
-    linhas = [f"<b>📦 CAMDA · TOTVS {dt:%d/%m %H:%M}</b>"]
-    if entradas:
-        linhas += ["", f"<b>📥 Entradas ({len(entradas)})</b>"]
-        for e in entradas:
-            extra = f" · saldo {e['de']}→{e['para']}"
-            if e["vendido"]:
-                extra += f", vendeu {e['vendido']}"
-            linhas.append(
-                f"• <code>{esc(str(e['codigo']))}</code> {esc(_nome(e['produto']))} — "
-                f"<b>{esc(fmt(e['produto'], e['entrada']))}</b><i>{esc(extra)}</i>"
-            )
-    if saidas:
-        linhas += ["", f"<b>📤 Saídas sem venda ({len(saidas)})</b>"]
-        for s in saidas:
-            extra = f" · saiu {s['saiu']}, vendeu {s['vendido']}"
-            linhas.append(
-                f"• <code>{esc(str(s['codigo']))}</code> {esc(_nome(s['produto']))} — "
-                f"<b>{esc(fmt(s['produto'], s['sem_venda']))}</b><i>{esc(extra)}</i>"
-            )
-    return "\n".join(linhas)
+# Primeira palavra que só diz o tipo do produto: sai do nome curto.
+_TIPOS = {
+    "HERBICIDA", "INSETICIDA", "FUNGICIDA", "ADJUVANTE", "ACARICIDA", "NEMATICIDA",
+    "FERTILIZANTE", "FOLIAR", "ADUBO", "ESPALHANTE", "OLEO", "ÓLEO", "INOCULANTE",
+    "SEMENTE", "SEMENTES", "FORMICIDA", "CUPINICIDA", "MOLUSCICIDA", "BACTERICIDA",
+    "REGULADOR", "ANTIBIOTICO", "ANTIBIÓTICO", "VERMIFUGO", "VERMÍFUGO", "VACINA",
+    "CARRAPATICIDA", "SAL", "RACAO", "RAÇÃO",
+}
+_RE_EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+
+
+def _nome_curto(produto: str) -> str:
+    """'272314 - HERBICIDA VIANCE 20L' → 'VIANCE 20L'."""
+    p = _nome(produto)
+    partes = p.split(" ", 1)
+    if len(partes) == 2 and partes[0].upper() in _TIPOS:
+        p = partes[1]
+    return p.strip()
+
+
+def _qtd(app: dict, produto: str, n: int, caixas: bool) -> str:
+    """Quantidade na embalagem física, sem emoji. Caixa (5L x 4) só quando pedida
+    e inteira — '0.5 cx' na pulseira mais atrapalha do que ajuda."""
+    q = _RE_EMOJI.sub("", app["_bp_fmt_qtd"](produto, n)).strip()
+
+    def cx(m):
+        v = float(m.group(1))
+        return f" ({v:g} cx)" if caixas and v == int(v) else ""
+    return re.sub(r" \(([\d.]+) cx [^)]*\)", cx, q).strip()
+
+
+def formatar_mensagem(app: dict, agora: str, vendidos: list, entradas: list, saidas: list) -> str:
+    """Texto simples, uma linha por produto, o NOME primeiro: a notificação
+    aparece cortada na pulseira (Mi Band), então nada de cabeçalho antes."""
+    linhas = []
+    for v in vendidos:
+        linhas.append(f"🛒 {_nome_curto(v['produto'])} · {_qtd(app, v['produto'], v['vendido'], False)}")
+    for e in entradas:
+        linhas.append(f"📥 {_nome_curto(e['produto'])} · chegou {_qtd(app, e['produto'], e['entrada'], True)}")
+    for s in saidas:
+        linhas.append(f"⚠️ {_nome_curto(s['produto'])} · {_qtd(app, s['produto'], s['sem_venda'], True)} sem venda")
+    return html.escape("\n".join(linhas))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1009,10 +1034,11 @@ def main() -> int:
             log.info("dry-run: %d produtos lidos, nada gravado", res["produtos"])
             return 0
         etapa = "resumo"
-        entradas, saidas = montar_resumo(app, res["agora"])
-        log.info("resumo: %d entrada(s), %d saída(s) sem venda", len(entradas), len(saidas))
-        if entradas or saidas:
-            avisar(formatar_mensagem(app, res["agora"], entradas, saidas))
+        vendidos, entradas, saidas = montar_resumo(app, res["agora"])
+        log.info("resumo: %d vendido(s), %d entrada(s), %d saída(s) sem venda",
+                 len(vendidos), len(entradas), len(saidas))
+        if vendidos or entradas or saidas:
+            avisar(formatar_mensagem(app, res["agora"], vendidos, entradas, saidas))
         return 0
     except ExtracaoErro as e:
         log.error("falhou em %s: %s", e.etapa, e.msg)
