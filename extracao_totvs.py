@@ -4,7 +4,7 @@ extracao_totvs.py — extração automática do TOTVS Analytics (GoodData) +
 upload no CAMDA Estoque + aviso no Telegram.
 
 Roda no GitHub Actions (.github/workflows/extracao.yml), a cada 2 h, de segunda
-a sábado, das 8 h às 18 h de Brasília. Script AVULSO: não é importado pelo app.
+a sábado, das 7h30 às 19h30 de Brasília. Script AVULSO: não é importado pelo app.
 
 O QUE FAZ
 ---------

@@ -205,7 +205,7 @@ antemão em vez de redescobri-las:
   `upload_parcial` recebe `data_ref` (a mesma data de `save_vendas_historico`) e
   roda ANTES dele. Zerados da planilha de vendas viram saída (como os ausentes).
 - `extracao_totvs.py` + `.github/workflows/extracao.yml`: a cada 2 h (seg–sáb,
-  8–18 h) exporta o dashboard do TOTVS Analytics, sobe como "Parcial (vendas)" com
+  7h30–19h30) exporta o dashboard do TOTVS Analytics, sobe como "Parcial (vendas)" com
   `agora`/`data_ref` explícitos e avisa no Telegram. Ele carrega as funções do
   app pelo `ast` (tudo antes de `_wd_dash = ...`, pulando a UI de nível de
   módulo): não renomeie `_wd_dash` nem as funções de `NECESSARIAS` sem ajustar o

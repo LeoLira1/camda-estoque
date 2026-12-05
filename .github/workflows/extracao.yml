@@ -1,8 +1,9 @@
 # Extração automática do TOTVS Analytics → CAMDA Estoque → aviso no Telegram.
 # Script: extracao_totvs.py (o cabeçalho dele explica cada etapa).
 #
-# Agenda: a cada 2 h, de segunda a sábado, das 8 h às 18 h de Brasília
-# (UTC-3 → 11 h a 21 h UTC). O GitHub só dispara agendamentos a partir do
+# Agenda: a cada 2 h, de segunda a sábado, das 7h30 às 19h30 de Brasília
+# (7h30, 9h30, 11h30, 13h30, 15h30, 17h30 e 19h30; UTC-3 → 10h30 a 22h30 UTC).
+# A das 19h30 pega o dia já fechado. O GitHub só dispara agendamentos a partir do
 # branch padrão e pode atrasar alguns minutos em horário de pico.
 #
 # Secrets (Settings → Secrets and variables → Actions):
@@ -16,7 +17,7 @@ name: Extração TOTVS Analytics
 
 on:
   schedule:
-    - cron: '0 11-21/2 * * 1-6'
+    - cron: '30 10-22/2 * * 1-6'
   workflow_dispatch:
     inputs:
       debug:
