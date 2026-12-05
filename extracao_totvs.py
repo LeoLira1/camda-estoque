@@ -195,8 +195,9 @@ NECESSARIAS = (
     "get_db", "sync_db", "read_excel_to_records", "upload_parcial",
     "save_vendas_historico", "sync_quantidades_from_estoque", "_GRUPO_MAP",
     "_registrar_alertas_1x_dia", "checar_saidas_sem_venda", "_bp_fmt_qtd",
-    "_SQL_ENTRADA", "_TOL_SAIDA_VENDA", "_codigo_key",
+    "_SQL_ENTRADA", "_TOL_SAIDA_VENDA", "_codigo_key", "_meta_get", "_meta_set",
 )
+META_ATUALIZADO = "totvs_atualizado_em"  # app_meta: "Última atualização" do último upload
 
 
 def _inicio_dashboard(node) -> bool:
@@ -671,7 +672,29 @@ def menu_do_dashboard(nav: Navegador, diag: dict):
     return item
 
 
-def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
+# Widget "#d Data de última atualização do GoodData": data e hora em que o
+# TOTVS atualizou os dados do dashboard (ex.: "04/12/2026 20:39:14").
+_JS_ATUALIZADO = """() => {
+  for (const w of document.querySelectorAll('.yui3-c-reportdashboardwidget')) {
+    const t = w.querySelector('.yui3-c-reportdashboardwidget-reportLabel, .yui3-c-reportdashboardwidget-reportLink');
+    if (!t || !/atualiza/i.test(t.getAttribute('title') || t.textContent || '')) continue;
+    const vals = [];
+    w.querySelectorAll('.gridTile .cell .captionWrapper').forEach(c => {
+      const v = (c.textContent || '').trim();
+      if (v && /\\d/.test(v) && !vals.includes(v)) vals.push(v);
+    });
+    return vals.join(' ');
+  }
+  return '';
+}"""
+
+
+class SemNovidade(Exception):
+    """O TOTVS não atualizou os dados desde o último upload."""
+
+
+def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool,
+                  ultimo: str = "", info: dict | None = None) -> bytes:
     from playwright.sync_api import TimeoutError as PwTimeout
     from playwright.sync_api import sync_playwright
 
@@ -740,6 +763,15 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
             page.wait_for_timeout(3000)
             idx = page.evaluate(_JS_MAIOR_RELATORIO, SEL_RELATORIO)
             nav.foto("dashboard")
+            try:
+                atualizado = (page.evaluate(_JS_ATUALIZADO) or "").strip()
+            except Exception:
+                atualizado = ""
+            if info is not None:
+                info["atualizado"] = atualizado
+            log.info("TOTVS: última atualização %s", atualizado or "(não encontrada na tela)")
+            if atualizado and atualizado == ultimo:
+                raise SemNovidade(atualizado)
             # PERÍODO: o dashboard guarda a última data escolhida (amanhã ainda
             # mostraria hoje). Se não é hoje, troca por cliques para "Hoje".
             periodo_ok = periodo_e_hoje(periodo_na_tela(page, dia), dia)
@@ -854,7 +886,8 @@ def _descrever_planilha(xlsx: Path) -> None:
             log.info("  linha %2d: %s", i, " | ".join(celulas))
 
 
-def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool) -> dict:
+def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool,
+                   atualizado: str = "") -> dict:
     data_ref = agora_dt.date().isoformat()
     agora = agora_dt.strftime("%Y-%m-%d %H:%M:%S")
     ok, result, zerados = app["read_excel_to_records"](str(xlsx))
@@ -881,6 +914,10 @@ def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool) -> 
         result, app["_GRUPO_MAP"], zerados, is_mestre=False,
         data_ref=data_ref, do_sync=False,
     )
+    if atualizado:
+        conn = app["get_db"]()
+        app["_meta_set"](conn, META_ATUALIZADO, atualizado)
+        conn.commit()
     try:
         app["sync_quantidades_from_estoque"](app["get_db"]())
     except Exception as e:
@@ -1008,6 +1045,7 @@ def main() -> int:
             enviar_telegram(texto)
 
     agora_dt = datetime.now(tz=BRT).replace(microsecond=0)
+    info: dict = {}
     etapa = "início"
     try:
         etapa = "app"
@@ -1021,12 +1059,18 @@ def main() -> int:
             if not usuario or not senha:
                 raise ExtracaoErro("config", "ANALYTICS_USER/ANALYTICS_PASS não configurados")
             etapa = "extração"
-            conteudo = exportar_xlsx(usuario, senha, agora_dt.date(), debug)
+            # Réplica local em dia; ler app_meta dela não gasta a cota do Turso.
+            ultimo = app["_meta_get"](_conectar(app), META_ATUALIZADO)
+            try:
+                conteudo = exportar_xlsx(usuario, senha, agora_dt.date(), debug, ultimo, info)
+            except SemNovidade as e:
+                log.info("TOTVS não atualizou desde o último upload (%s): nada a fazer", e)
+                return 0
             xlsx = AQUI / f".totvs_{agora_dt:%Y%m%d_%H%M}.xlsx"
             xlsx.write_bytes(conteudo)
         etapa = "upload"
         try:
-            res = subir_planilha(app, xlsx, agora_dt, args.dry_run)
+            res = subir_planilha(app, xlsx, agora_dt, args.dry_run, info.get("atualizado", ""))
         finally:
             if not args.xlsx:
                 xlsx.unlink(missing_ok=True)
