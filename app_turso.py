@@ -7895,7 +7895,11 @@ def upload_parcial_estoque(records: list, do_sync: bool = True,
 def popular_contagem(records: list, upload_id: int, conn, zerados: list = None) -> None:
     """Mantém itens pendentes anteriores e atualiza/insere todos os itens do upload.
 
-    - Se o produto já existe na lista (mesmo código): atualiza com dados mais recentes e volta para 'pendente'.
+    - Se o produto já existe na lista (mesmo código): só volta para 'pendente' (com
+      qtd_estoque/registrado_em novos) quando o saldo do upload é DIFERENTE do
+      qtd_estoque gravado no item. Saldo igual = nada muda (status, motivo,
+      registrado_em ficam como estão) — senão a extração de hora em hora reabria
+      todo item já contado.
     - Se é produto novo: insere normalmente.
     - Itens pendentes não presentes no novo upload permanecem até serem confirmados.
     - zerados: itens com qtd_estoque=0 da planilha que devem aparecer na contagem (ex: Vantacor zerado).
@@ -7920,17 +7924,26 @@ def popular_contagem(records: list, upload_id: int, conn, zerados: list = None) 
     # 1 query para buscar todos os códigos existentes de uma vez
     codigos = [item[1] for item in itens_novos]
     ph = ",".join(["?"] * len(codigos))
-    existing_codigos = {
-        row[0] for row in conn.execute(
-            f"SELECT codigo FROM contagem_itens WHERE codigo IN ({ph})", codigos
-        ).fetchall()
-    }
+    # codigo -> saldos gravados (pode haver mais de uma linha por código)
+    existentes: dict = {}
+    for cod, qtd in conn.execute(
+        f"SELECT codigo, qtd_estoque FROM contagem_itens WHERE codigo IN ({ph})", codigos
+    ).fetchall():
+        existentes.setdefault(cod, []).append(qtd)
+
+    def _mudou(antigo, novo) -> bool:
+        try:
+            return abs(float(antigo or 0) - float(novo or 0)) > 1e-9
+        except (TypeError, ValueError):
+            return True
 
     update_data, insert_data = [], []
     for item in itens_novos:
         uid, codigo, produto, categoria, qtd_estoque, status, motivo, qtd_div, reg_em = item
-        if codigo in existing_codigos:
-            update_data.append((uid, produto, categoria, qtd_estoque, reg_em, codigo))
+        if codigo in existentes:
+            # Saldo igual ao gravado → não mexe em nada.
+            if any(_mudou(q, qtd_estoque) for q in existentes[codigo]):
+                update_data.append((uid, produto, categoria, qtd_estoque, reg_em, codigo, qtd_estoque))
         else:
             insert_data.append(item)
 
@@ -7939,7 +7952,7 @@ def popular_contagem(records: list, upload_id: int, conn, zerados: list = None) 
             UPDATE contagem_itens
             SET upload_id = ?, produto = ?, categoria = ?, qtd_estoque = ?,
                 status = 'pendente', motivo = '', qtd_divergencia = 0, registrado_em = ?
-            WHERE codigo = ?
+            WHERE codigo = ? AND qtd_estoque != ?
         """, update_data)
     if insert_data:
         conn.executemany("""
@@ -8002,8 +8015,14 @@ def atualizar_item_contagem(
     now = datetime.now(tz=_BRT).strftime("%Y-%m-%d %H:%M:%S")
     rows_afetadas = 0
 
+    # qtd_estoque passa a ser o saldo do sistema no momento da confirmação:
+    # é contra ele que popular_contagem decide se o item reabre no próximo upload
+    # (Parcial Estoque e upload do mestre não atualizam contagem_itens).
     conn.execute(
-        "UPDATE contagem_itens SET status=?, motivo=?, qtd_divergencia=?, confirmado_em=? WHERE id=?",
+        "UPDATE contagem_itens SET status=?, motivo=?, qtd_divergencia=?, confirmado_em=?, "
+        "qtd_estoque = COALESCE((SELECT em.qtd_sistema FROM estoque_mestre em "
+        "WHERE em.codigo = contagem_itens.codigo), qtd_estoque) "
+        "WHERE id=?",
         [status, motivo, qtd_divergencia, now, item_id]
     )
 
