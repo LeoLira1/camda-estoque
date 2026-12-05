@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""
+extracao_totvs.py — extração automática do TOTVS Analytics (GoodData) +
+upload no CAMDA Estoque + aviso no Telegram.
+
+Roda no GitHub Actions (.github/workflows/extracao.yml), a cada 2 h, de segunda
+a sábado, das 7h30 às 19h30 de Brasília. Script AVULSO: não é importado pelo app.
+
+O QUE FAZ
+---------
+1. Abre o Chromium headless (Playwright) e faz login no TOTVS Analytics com
+   ANALYTICS_USER / ANALYTICS_PASS (primeiro pela API de login do GoodData,
+   que não depende da tela; se ela recusar, pelo formulário).
+2. Abre o dashboard e exporta o relatório em XLSX pelo menu do relatório,
+   confirmando o modal.
+3. FILTRO DE DATA: o widget de data do GoodData ignora page.fill()/type(), então
+   o filtro do dia é aplicado interceptando a requisição de export (page.route):
+   toda restrição de data do corpo (`constraint` floating/interval do dashboard
+   clássico, ou relative/absoluteDateFilter do AFM) vira o intervalo
+   [hoje, hoje]. Se a requisição de export não trouxer filtro de data nenhum, o
+   script PARA com erro — subir planilha de outro período estragaria o histórico
+   de vendas.
+4. Sobe a planilha com as funções do próprio app_turso.py
+   (read_excel_to_records → upload_parcial → save_vendas_historico → mapa →
+   sync → alertas), passando a data dos dados explicitamente.
+5. Lê o que este upload gravou em variacao_estoque e manda no Telegram:
+   - entradas: saldo novo − anterior + vendas do período entre os uploads;
+   - saídas sem venda: a mesma regra da aba 📥📤 Movimentações
+     (checar_saidas_sem_venda), só as quedas deste upload que as vendas do
+     período não explicam.
+   Sem mudança, não manda nada. Falha (login, timeout, planilha vazia) manda
+   um aviso curto e sai com código 1.
+
+COMO O APP É CARREGADO
+----------------------
+app_turso.py é um script Streamlit: importá-lo rodaria a tela de login e o
+dashboard. `carregar_app()` lê o arquivo com `ast` e executa só o que vem antes
+do dashboard (imports, funções, constantes), pulando as chamadas de UI de nível
+de módulo. As funções são exatamente as do app — nada é copiado.
+
+USO
+---
+    python extracao_totvs.py                      # extração completa
+    python extracao_totvs.py --xlsx arquivo.xlsx  # pula o navegador (teste do upload)
+    python extracao_totvs.py --dry-run --xlsx a.xlsx   # só lê a planilha, não grava
+    python extracao_totvs.py --debug              # salva prints/HTML em extracao_debug/
+
+Variáveis: ANALYTICS_USER, ANALYTICS_PASS, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID,
+TURSO_DATABASE_URL, TURSO_AUTH_TOKEN (sem as duas do Turso o app cai no
+camda_local.db). Opcional: CHROMIUM_PATH (executável do Chromium).
+
+ATENÇÃO: o repositório é público, e os logs do Actions também. O script só
+escreve CONTAGENS no log — nunca nomes de produto, quantidades ou segredos.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import html
+import json
+import logging
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+AQUI = Path(__file__).resolve().parent
+BRT = timezone(timedelta(hours=-3))
+
+# TOTVS_BASE_URL só para teste local (servidor falso); em produção fica o padrão.
+BASE_URL = os.environ.get("TOTVS_BASE_URL", "https://analytics.totvs.com.br").rstrip("/")
+WORKSPACE = "y2p605otpuwbzum8wjbkb14f9a3qlimy"
+DASHBOARD_OBJ = "1994697"
+DASHBOARD_TAB = "870a43a2754c"
+DASHBOARD_URL = (
+    f"{BASE_URL}/#s=/gdc/workspaces/{WORKSPACE}|workspaceDashboardPage|"
+    f"/gdc/md/{WORKSPACE}/obj/{DASHBOARD_OBJ}|{DASHBOARD_TAB}"
+)
+
+DEBUG_DIR = AQUI / "extracao_debug"
+TIMEOUT_PAGINA_MS = 90_000
+TIMEOUT_EXPORT_S = 240
+
+# ── Seletores da tela (o dashboard clássico do GoodData) ─────────────────────
+# Listas em ordem de preferência; vale o primeiro VISÍVEL. Se a TOTVS mudar a
+# tela, é aqui que se mexe (rode com --debug e veja os prints em extracao_debug/).
+SEL_LOGIN_USUARIO = [
+    "input[type=email]", "input[name=email]", "input[name=username]",
+    "input[name=login]", "input#email", "input#username", "input[type=text]",
+]
+SEL_LOGIN_SENHA = ["input[type=password]"]
+SEL_LOGIN_ENVIAR = [
+    "button[type=submit]", "input[type=submit]",
+    "button:has-text('Entrar')", "button:has-text('Acessar')",
+    "button:has-text('Sign in')", "button:has-text('Log in')",
+    "button:has-text('Continuar')", "button:has-text('Próximo')", "button:has-text('Next')",
+]
+# Relatório dentro do dashboard (o menu de opções só aparece no hover).
+SEL_RELATORIO = [
+    ".yui3-c-reportdashboardwidget", "[class*='reportDashboardWidget']",
+    "[class*='c-reportDashboardWidget']", "[class*='reportWidget']",
+    "[class*='report-widget']", ".s-dashboard-report", "[class*='dashboardReport']",
+]
+# Botão que abre o menu do relatório.
+SEL_MENU_RELATORIO = [
+    "[class*='s-btn-options']", "[class*='options']", "[title*='Opç']",
+    "[title*='Option']", "[class*='download']", "[class*='export']",
+    "[title*='Download']", "[title*='Baixar']", "[title*='Export']",
+]
+RE_ITEM_XLSX = re.compile(r"xlsx", re.I)
+RE_ITEM_DOWNLOAD = re.compile(r"^\s*(download|baixar|exportar|export)\b", re.I)
+RE_BOTAO_CONFIRMAR = re.compile(r"^\s*(exportar|export|baixar|download|confirmar|ok)\s*$", re.I)
+
+# Requisições de export do GoodData (dashboard clássico e AFM).
+RE_URL_EXPORT = re.compile(
+    r"/gdc/(exporter/|app/projects/[^/]+/(execute/raw|executeAfm/export))"
+)
+
+log = logging.getLogger("extracao")
+
+
+class ExtracaoErro(Exception):
+    """Falha esperada, com a etapa para a mensagem do Telegram."""
+
+    def __init__(self, etapa: str, msg: str):
+        super().__init__(msg)
+        self.etapa = etapa
+        self.msg = msg
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Telegram
+# ══════════════════════════════════════════════════════════════════════════════
+
+_LIMITE_TELEGRAM = 3800  # a API aceita 4096; folga para as tags HTML
+
+
+def _partes(texto: str) -> list:
+    partes, atual = [], ""
+    for linha in texto.split("\n"):
+        if len(atual) + len(linha) + 1 > _LIMITE_TELEGRAM and atual:
+            partes.append(atual)
+            atual = ""
+        atual += linha + "\n"
+    if atual.strip():
+        partes.append(atual)
+    return partes
+
+
+def enviar_telegram(texto: str) -> bool:
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat:
+        log.warning("TELEGRAM_TOKEN/TELEGRAM_CHAT_ID não configurados — mensagem não enviada")
+        return False
+    ok = True
+    for parte in _partes(texto):
+        dados = json.dumps({
+            "chat_id": chat, "text": parte, "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=dados,
+            headers={"Content-Type": "application/json"},
+        )
+        for tentativa in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    r.read()
+                break
+            except urllib.error.HTTPError as e:
+                # 4xx = token/chat errado: não adianta repetir. Nunca loga a URL (tem o token).
+                log.error("Telegram respondeu HTTP %s", e.code)
+                if e.code < 500:
+                    ok = False
+                    break
+            except Exception as e:  # rede
+                log.error("Telegram falhou: %s", type(e).__name__)
+            time.sleep(3 * (tentativa + 1))
+        else:
+            ok = False
+    return ok
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Funções do app (app_turso.py sem a UI)
+# ══════════════════════════════════════════════════════════════════════════════
+
+NECESSARIAS = (
+    "get_db", "sync_db", "read_excel_to_records", "upload_parcial",
+    "save_vendas_historico", "sync_quantidades_from_estoque", "_GRUPO_MAP",
+    "_registrar_alertas_1x_dia", "checar_saidas_sem_venda", "_bp_fmt_qtd",
+    "_SQL_ENTRADA", "_TOL_SAIDA_VENDA", "_codigo_key",
+)
+
+
+def _inicio_dashboard(node) -> bool:
+    """Primeira instrução do dashboard: `_wd_dash = get_weather_...()`."""
+    return isinstance(node, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id == "_wd_dash" for t in node.targets
+    )
+
+
+def carregar_app() -> dict:
+    caminho = AQUI / "app_turso.py"
+    src = caminho.read_text(encoding="utf-8")
+    arvore = ast.parse(src, filename=str(caminho))
+    if str(AQUI) not in sys.path:
+        sys.path.insert(0, str(AQUI))
+    logging.getLogger("streamlit").setLevel(logging.ERROR)
+
+    ns: dict = {"__name__": "app_turso_core", "__file__": str(caminho)}
+    achou_fim = False
+    for node in arvore.body:
+        if _inicio_dashboard(node):
+            achou_fim = True
+            break
+        # UI de nível de módulo: st.markdown(...), login (if), session_state…
+        if isinstance(node, (ast.Expr, ast.If, ast.With, ast.For, ast.While)):
+            continue
+        codigo = compile(ast.Module(body=[node], type_ignores=[]), str(caminho), "exec")
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            try:
+                exec(codigo, ns)
+            except Exception as e:  # ex.: _CAL_TOKEN = st.session_state.… (só da UI)
+                log.debug("ignorado (linha %s): %s", node.lineno, e)
+        else:
+            exec(codigo, ns)
+    if not achou_fim:
+        raise ExtracaoErro("app", "não achei o início do dashboard (_wd_dash) em app_turso.py")
+    faltando = [n for n in NECESSARIAS if n not in ns]
+    if faltando:
+        raise ExtracaoErro("app", f"funções ausentes em app_turso.py: {', '.join(faltando)}")
+    return ns
+
+
+def _conectar(app: dict):
+    """get_db() com 1 retry: réplica local corrompida/sem metadata é apagada."""
+    try:
+        return app["get_db"]()
+    except Exception as e:
+        if "invalid local state" not in str(e) and "metadata" not in str(e):
+            raise
+        log.warning("réplica local inválida — apagando e baixando de novo")
+        for f in AQUI.glob("camda_local.db*"):
+            f.unlink(missing_ok=True)
+        app["_get_connection"].clear()
+        return app["get_db"]()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Navegador
+# ══════════════════════════════════════════════════════════════════════════════
+
+def aplicar_dia(obj, dia: str) -> int:
+    """Troca toda restrição de DATA do corpo do export por [dia, dia].
+
+    Dashboard clássico: `{"constraint": {"type": "floating"|"interval", ...}}`
+    (filtro de atributo usa type "list", que não é tocado). AFM:
+    relativeDateFilter/absoluteDateFilter → absoluteDateFilter do dia.
+    Devolve quantas restrições trocou.
+    """
+    n = 0
+    if isinstance(obj, dict):
+        c = obj.get("constraint")
+        if isinstance(c, dict) and c.get("type") in ("floating", "interval"):
+            c["type"] = "interval"
+            c["from"] = dia
+            c["to"] = dia
+            n += 1
+        for chave in ("relativeDateFilter", "absoluteDateFilter"):
+            f = obj.get(chave)
+            if isinstance(f, dict) and "dataSet" in f:
+                obj.pop(chave)
+                obj["absoluteDateFilter"] = {"dataSet": f["dataSet"], "from": dia, "to": dia}
+                n += 1
+        for chave, v in list(obj.items()):
+            if chave not in ("constraint", "absoluteDateFilter"):
+                n += aplicar_dia(v, dia)
+    elif isinstance(obj, list):
+        for v in obj:
+            n += aplicar_dia(v, dia)
+    return n
+
+
+class Navegador:
+    def __init__(self, page, debug: bool):
+        self.page = page
+        self.debug = debug
+        self.passo = 0
+
+    def foto(self, nome: str) -> None:
+        """Print + HTML da tela, só com --debug (o repo é público: nada vai pro log)."""
+        if not self.debug:
+            return
+        self.passo += 1
+        DEBUG_DIR.mkdir(exist_ok=True)
+        base = DEBUG_DIR / f"{self.passo:02d}_{nome}"
+        try:
+            self.page.screenshot(path=f"{base}.png", full_page=True)
+            Path(f"{base}.html").write_text(self.page.content(), encoding="utf-8")
+        except Exception as e:
+            log.debug("foto %s falhou: %s", nome, e)
+
+    def visivel(self, seletores: list, dentro=None, timeout_ms: int = 0):
+        """Primeiro elemento visível de qualquer seletor (em todos os frames)."""
+        fim = time.monotonic() + timeout_ms / 1000
+        while True:
+            raizes = [dentro] if dentro is not None else [self.page] + [
+                f for f in self.page.frames if f != self.page.main_frame
+            ]
+            for raiz in raizes:
+                for sel in seletores:
+                    try:
+                        loc = raiz.locator(sel)
+                        for i in range(min(loc.count(), 10)):
+                            el = loc.nth(i)
+                            if el.is_visible():
+                                return el
+                    except Exception:
+                        continue
+            if time.monotonic() >= fim:
+                return None
+            time.sleep(0.5)
+
+    def por_texto(self, regex: re.Pattern, timeout_ms: int = 0, papeis=None):
+        """Elemento visível cujo texto casa com a regex (menus e botões)."""
+        fim = time.monotonic() + timeout_ms / 1000
+        papeis = papeis or ["menuitem", "button", "link", "option"]
+        while True:
+            for raiz in [self.page] + [f for f in self.page.frames if f != self.page.main_frame]:
+                candidatos = [raiz.get_by_role(p, name=regex) for p in papeis]
+                candidatos.append(raiz.get_by_text(regex))
+                for loc in candidatos:
+                    try:
+                        for i in range(min(loc.count(), 10)):
+                            el = loc.nth(i)
+                            if el.is_visible():
+                                return el
+                    except Exception:
+                        continue
+            if time.monotonic() >= fim:
+                return None
+            time.sleep(0.5)
+
+
+def _logado(page) -> bool:
+    try:
+        r = page.request.get(f"{BASE_URL}/gdc/account/profile/current",
+                             headers={"Accept": "application/json"}, timeout=30_000)
+        return r.status == 200
+    except Exception:
+        return False
+
+
+def login(nav: Navegador, usuario: str, senha: str) -> None:
+    page = nav.page
+    status_api = None
+    # 1) API de login do GoodData: devolve o cookie de sessão (SST) no contexto
+    #    do navegador; /gdc/account/token troca pelo token temporário (TT).
+    try:
+        r = page.request.post(
+            f"{BASE_URL}/gdc/account/login",
+            data=json.dumps({"postUserLogin": {
+                "login": usuario, "password": senha, "remember": 1, "verify_level": 0,
+            }}),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            timeout=60_000,
+        )
+        status_api = r.status
+        log.info("login pela API: HTTP %s", r.status)
+        if r.ok:
+            page.request.get(f"{BASE_URL}/gdc/account/token",
+                             headers={"Accept": "application/json"}, timeout=60_000)
+            if _logado(page):
+                return
+    except Exception as e:
+        log.info("login pela API indisponível (%s) — tentando pela tela", type(e).__name__)
+
+    # 2) Formulário (pode ser em duas etapas: e-mail → próximo → senha).
+    page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=TIMEOUT_PAGINA_MS)
+    nav.foto("login_tela")
+    campo_user = nav.visivel(SEL_LOGIN_USUARIO, timeout_ms=45_000)
+    if campo_user is None:
+        if _logado(page):
+            return
+        if status_api in (400, 401, 403):
+            raise ExtracaoErro("login", f"usuário ou senha recusados (HTTP {status_api})")
+        raise ExtracaoErro("login", "tela de login não apareceu")
+    campo_user.fill(usuario)
+    campo_senha = nav.visivel(SEL_LOGIN_SENHA, timeout_ms=2_000)
+    if campo_senha is None:
+        botao = nav.visivel(SEL_LOGIN_ENVIAR)
+        if botao is not None:
+            botao.click()
+        campo_senha = nav.visivel(SEL_LOGIN_SENHA, timeout_ms=30_000)
+    if campo_senha is None:
+        raise ExtracaoErro("login", "campo de senha não apareceu")
+    campo_senha.fill(senha)
+    botao = nav.visivel(SEL_LOGIN_ENVIAR)
+    if botao is not None:
+        botao.click()
+    else:
+        campo_senha.press("Enter")
+    fim = time.monotonic() + 60
+    while time.monotonic() < fim:
+        if _logado(page):
+            return
+        time.sleep(2)
+    nav.foto("login_falhou")
+    raise ExtracaoErro("login", "usuário/senha recusados ou login não concluiu em 60 s")
+
+
+def _baixar_resultado(page, uri: str) -> bytes | None:
+    """Polling do resultado do export (202 = ainda gerando)."""
+    url = uri if uri.startswith("http") else BASE_URL + uri
+    fim = time.monotonic() + TIMEOUT_EXPORT_S
+    while time.monotonic() < fim:
+        r = page.request.get(url, timeout=60_000)
+        if r.status == 200:
+            corpo = r.body()
+            if corpo[:2] == b"PK":  # xlsx = zip
+                return corpo
+            return None
+        if r.status not in (201, 202):
+            return None
+        time.sleep(2)
+    return None
+
+
+def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool) -> bytes:
+    from playwright.sync_api import TimeoutError as PwTimeout
+    from playwright.sync_api import sync_playwright
+
+    dia_iso = dia.isoformat()
+    estado = {"reescritas": 0, "exports": 0, "uri": None, "download": None, "corpos": []}
+
+    def interceptar(route, request):
+        if request.method != "POST":
+            return route.continue_()
+        try:
+            corpo = json.loads(request.post_data or "")
+        except Exception:
+            return route.continue_()
+        estado["exports"] += 1
+        if debug:
+            estado["corpos"].append({"url": request.url, "antes": corpo})
+        n = aplicar_dia(corpo, dia_iso)
+        estado["reescritas"] += n
+        if debug:
+            estado["corpos"][-1]["depois"] = corpo
+        if n:
+            return route.continue_(post_data=json.dumps(corpo))
+        return route.continue_()
+
+    def ao_responder(resp):
+        if RE_URL_EXPORT.search(resp.url) and resp.request.method == "POST":
+            try:
+                dados = resp.json()
+            except Exception:
+                return
+            uri = dados.get("uri") or (dados.get("exportResult") or {}).get("uri")
+            if uri:
+                estado["uri"] = uri
+
+    with sync_playwright() as p:
+        exe = os.environ.get("CHROMIUM_PATH") or None
+        browser = p.chromium.launch(headless=True, executable_path=exe)
+        ctx = browser.new_context(
+            accept_downloads=True, locale="pt-BR", timezone_id="America/Sao_Paulo",
+            viewport={"width": 1600, "height": 1000},
+        )
+        ctx.set_default_timeout(TIMEOUT_PAGINA_MS)
+        page = ctx.new_page()
+        nav = Navegador(page, debug)
+        page.on("download", lambda d: estado.__setitem__("download", d))
+        page.on("response", ao_responder)
+        try:
+            login(nav, usuario, senha)
+            page.route(RE_URL_EXPORT, interceptar)
+            page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=TIMEOUT_PAGINA_MS)
+            try:
+                page.wait_for_load_state("networkidle", timeout=TIMEOUT_PAGINA_MS)
+            except PwTimeout:
+                pass  # o dashboard às vezes mantém polling aberto
+            relatorio = nav.visivel(SEL_RELATORIO, timeout_ms=60_000)
+            nav.foto("dashboard")
+            if relatorio is None:
+                raise ExtracaoErro("dashboard", "relatório não apareceu no dashboard")
+
+            # Menu do relatório (aparece no hover) → XLSX → confirmar o modal.
+            relatorio.hover()
+            botao_menu = nav.visivel(SEL_MENU_RELATORIO, dentro=relatorio, timeout_ms=10_000) \
+                or nav.visivel(SEL_MENU_RELATORIO, timeout_ms=5_000)
+            if botao_menu is None:
+                raise ExtracaoErro("export", "botão de opções do relatório não encontrado")
+            botao_menu.click()
+            item = nav.por_texto(RE_ITEM_XLSX, timeout_ms=5_000)
+            if item is None:  # submenu "Download/Exportar" antes do formato
+                sub = nav.por_texto(RE_ITEM_DOWNLOAD, timeout_ms=5_000)
+                if sub is not None:
+                    sub.hover()
+                    sub.click()
+                item = nav.por_texto(RE_ITEM_XLSX, timeout_ms=10_000)
+            nav.foto("menu")
+            if item is None:
+                raise ExtracaoErro("export", "opção XLSX não encontrada no menu do relatório")
+            item.click()
+            confirmar = nav.por_texto(RE_BOTAO_CONFIRMAR, timeout_ms=15_000, papeis=["button"])
+            nav.foto("modal")
+            if confirmar is not None:
+                confirmar.click()
+
+            fim = time.monotonic() + TIMEOUT_EXPORT_S
+            uri_desde = None
+            while time.monotonic() < fim:
+                if estado["download"] is not None:
+                    break
+                if estado["uri"] and uri_desde is None:
+                    uri_desde = time.monotonic()
+                # Sem evento de download 30 s depois do export criado: baixa direto.
+                if uri_desde and time.monotonic() - uri_desde > 30:
+                    break
+                page.wait_for_timeout(1000)
+            nav.foto("depois_export")
+
+            if estado["exports"] and not estado["reescritas"]:
+                raise ExtracaoErro(
+                    "filtro", "a requisição de export não trouxe filtro de data — "
+                    "nada foi enviado ao estoque (rode com debug para ver o corpo)",
+                )
+            if estado["download"] is not None:
+                destino = DEBUG_DIR.parent / ".extracao_tmp.xlsx"
+                estado["download"].save_as(destino)
+                conteudo = destino.read_bytes()
+                destino.unlink(missing_ok=True)
+            elif estado["uri"]:
+                conteudo = _baixar_resultado(page, estado["uri"])
+            else:
+                raise ExtracaoErro("export", "o export não começou (nenhuma requisição de export)")
+            if not estado["reescritas"]:
+                raise ExtracaoErro("filtro", "não consegui aplicar o filtro de data no export")
+            if not conteudo or conteudo[:2] != b"PK":
+                raise ExtracaoErro("export", "o arquivo baixado não é um XLSX")
+            log.info("XLSX baixado: %d bytes, %d filtro(s) de data trocado(s) para %s",
+                     len(conteudo), estado["reescritas"], dia_iso)
+            return conteudo
+        except PwTimeout as e:
+            nav.foto("timeout")
+            raise ExtracaoErro("timeout", str(e).splitlines()[0][:160]) from e
+        except ExtracaoErro:
+            nav.foto("erro")
+            raise
+        finally:
+            if debug and estado["corpos"]:
+                DEBUG_DIR.mkdir(exist_ok=True)
+                (DEBUG_DIR / "export_requests.json").write_text(
+                    json.dumps(estado["corpos"], ensure_ascii=False, indent=1), encoding="utf-8")
+            ctx.close()
+            browser.close()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Upload + resumo
+# ══════════════════════════════════════════════════════════════════════════════
+
+def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool) -> dict:
+    data_ref = agora_dt.date().isoformat()
+    agora = agora_dt.strftime("%Y-%m-%d %H:%M:%S")
+    ok, result, zerados = app["read_excel_to_records"](str(xlsx))
+    if not ok:
+        raise ExtracaoErro("planilha", str(result)[:200])
+    if not result:
+        raise ExtracaoErro("planilha", "planilha vazia")
+    com_venda = sum(1 for r in result if "qtd_vendida" in r)
+    log.info("planilha: %d produtos (%d no formato vendas), %d zerados",
+             len(result), com_venda, len(zerados or []))
+    if not com_venda:
+        raise ExtracaoErro("planilha", "a planilha não tem a coluna de quantidade vendida")
+    if dry_run:
+        return {"agora": agora, "produtos": len(result)}
+
+    _conectar(app)
+    ok_up, msg = app["upload_parcial"](
+        result, zerados, do_sync=False, data_ref=data_ref, agora=agora,
+    )
+    if not ok_up:
+        raise ExtracaoErro("upload", re.sub(r"<[^>]+>", "", str(msg))[:200])
+    app["save_vendas_historico"](
+        result, app["_GRUPO_MAP"], zerados, is_mestre=False,
+        data_ref=data_ref, do_sync=False,
+    )
+    try:
+        app["sync_quantidades_from_estoque"](app["get_db"]())
+    except Exception as e:
+        log.warning("mapa do rack não sincronizado: %s", type(e).__name__)
+    app["sync_db"]()
+    # Mesmo efeito do pop("alertas_cache") do upload pela tela: entradas e
+    # saídas sem venda entram na 📋 Contagem.
+    try:
+        app["_registrar_alertas_1x_dia"](forcar=True)
+    except Exception as e:
+        log.warning("alertas não registrados: %s", type(e).__name__)
+    log.info("upload ok (%s)", agora)
+    return {"agora": agora, "produtos": len(result)}
+
+
+def _nome(produto: str) -> str:
+    p = str(produto or "").strip()
+    return p.split(" - ", 1)[-1] if " - " in p else p
+
+
+def montar_resumo(app: dict, agora: str) -> tuple:
+    """(entradas, saídas sem venda) deste upload."""
+    conn = app["get_db"]()
+    expr = app["_SQL_ENTRADA"]
+    linhas = conn.execute(
+        f"SELECT codigo, produto, qtd_anterior, qtd_atual, delta, "
+        f"COALESCE(vendido_periodo, 0), {expr} "
+        "FROM variacao_estoque WHERE detectado_em = ? ORDER BY produto",
+        (agora,),
+    ).fetchall()
+
+    entradas = [
+        {"codigo": c, "produto": p, "de": int(a or 0), "para": int(b or 0),
+         "vendido": int(v or 0), "entrada": int(e or 0)}
+        for c, p, a, b, d, v, e in linhas if int(e or 0) > 0
+    ]
+
+    # Saídas sem venda: o grupo (código, dia) tem de estar suspeito pela regra
+    # da aba Movimentações, E a queda DESTE upload não pode ser explicada pela
+    # venda do mesmo período (senão o mesmo grupo seria avisado a cada 2 h).
+    app["checar_saidas_sem_venda"].clear()
+    key = app["_codigo_key"]
+    suspeitos = {
+        (key(g["codigo"]), g["dia"]): g
+        for g in app["checar_saidas_sem_venda"](apenas_pendentes=False)
+    }
+    tol = app["_TOL_SAIDA_VENDA"]
+    saidas = []
+    for c, p, a, b, d, v, e in linhas:
+        d, v = int(d or 0), int(v or 0)
+        sem_venda = -(d + v)
+        if d < 0 and sem_venda > tol and (key(c), agora[:10]) in suspeitos:
+            saidas.append({"codigo": c, "produto": p, "de": int(a or 0), "para": int(b or 0),
+                           "saiu": -d, "vendido": v, "sem_venda": sem_venda})
+    return entradas, saidas
+
+
+def formatar_mensagem(app: dict, agora: str, entradas: list, saidas: list) -> str:
+    fmt = app["_bp_fmt_qtd"]
+    esc = html.escape
+    dt = datetime.strptime(agora, "%Y-%m-%d %H:%M:%S")
+    linhas = [f"<b>📦 CAMDA · TOTVS {dt:%d/%m %H:%M}</b>"]
+    if entradas:
+        linhas += ["", f"<b>📥 Entradas ({len(entradas)})</b>"]
+        for e in entradas:
+            extra = f" · saldo {e['de']}→{e['para']}"
+            if e["vendido"]:
+                extra += f", vendeu {e['vendido']}"
+            linhas.append(
+                f"• <code>{esc(str(e['codigo']))}</code> {esc(_nome(e['produto']))} — "
+                f"<b>{esc(fmt(e['produto'], e['entrada']))}</b><i>{esc(extra)}</i>"
+            )
+    if saidas:
+        linhas += ["", f"<b>📤 Saídas sem venda ({len(saidas)})</b>"]
+        for s in saidas:
+            extra = f" · saiu {s['saiu']}, vendeu {s['vendido']}"
+            linhas.append(
+                f"• <code>{esc(str(s['codigo']))}</code> {esc(_nome(s['produto']))} — "
+                f"<b>{esc(fmt(s['produto'], s['sem_venda']))}</b><i>{esc(extra)}</i>"
+            )
+    return "\n".join(linhas)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--xlsx", help="usa este arquivo em vez de extrair do TOTVS")
+    ap.add_argument("--dry-run", action="store_true", help="só lê a planilha; não grava nem avisa")
+    ap.add_argument("--debug", action="store_true", help="salva prints e requisições em extracao_debug/")
+    ap.add_argument("--sem-telegram", action="store_true", help="imprime a mensagem em vez de enviar")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    debug = args.debug or os.environ.get("EXTRACAO_DEBUG", "").lower() in ("1", "true", "yes")
+
+    def avisar(texto: str) -> None:
+        if args.sem_telegram or args.dry_run:
+            print(texto)
+        else:
+            enviar_telegram(texto)
+
+    agora_dt = datetime.now(tz=BRT).replace(microsecond=0)
+    etapa = "início"
+    try:
+        etapa = "app"
+        app = carregar_app()
+        if args.xlsx:
+            xlsx = Path(args.xlsx)
+        else:
+            usuario = os.environ.get("ANALYTICS_USER", "").strip()
+            senha = os.environ.get("ANALYTICS_PASS", "")
+            if not usuario or not senha:
+                raise ExtracaoErro("config", "ANALYTICS_USER/ANALYTICS_PASS não configurados")
+            etapa = "extração"
+            conteudo = exportar_xlsx(usuario, senha, agora_dt.date(), debug)
+            xlsx = AQUI / f".totvs_{agora_dt:%Y%m%d_%H%M}.xlsx"
+            xlsx.write_bytes(conteudo)
+        etapa = "upload"
+        try:
+            res = subir_planilha(app, xlsx, agora_dt, args.dry_run)
+        finally:
+            if not args.xlsx:
+                xlsx.unlink(missing_ok=True)
+        if args.dry_run:
+            log.info("dry-run: %d produtos lidos, nada gravado", res["produtos"])
+            return 0
+        etapa = "resumo"
+        entradas, saidas = montar_resumo(app, res["agora"])
+        log.info("resumo: %d entrada(s), %d saída(s) sem venda", len(entradas), len(saidas))
+        if entradas or saidas:
+            avisar(formatar_mensagem(app, res["agora"], entradas, saidas))
+        return 0
+    except ExtracaoErro as e:
+        log.error("falhou em %s: %s", e.etapa, e.msg)
+        avisar(f"⚠️ <b>Extração TOTVS falhou</b> ({html.escape(e.etapa)} · {agora_dt:%d/%m %H:%M})\n"
+               f"{html.escape(e.msg[:300])}")
+        return 1
+    except Exception as e:
+        log.exception("erro inesperado em %s", etapa)
+        primeira = (str(e).splitlines() or [""])[0][:200]
+        avisar(f"⚠️ <b>Extração TOTVS falhou</b> ({html.escape(etapa)} · {agora_dt:%d/%m %H:%M})\n"
+               f"{html.escape(type(e).__name__)}: {html.escape(primeira)}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

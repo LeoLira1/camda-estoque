@@ -1,0 +1,89 @@
+# Extração automática do TOTVS Analytics → CAMDA Estoque → aviso no Telegram.
+# Script: extracao_totvs.py (o cabeçalho dele explica cada etapa).
+#
+# Agenda: a cada 2 h, de segunda a sábado, das 7h30 às 19h30 de Brasília
+# (7h30, 9h30, 11h30, 13h30, 15h30, 17h30 e 19h30; UTC-3 → 10h30 a 22h30 UTC).
+# A das 19h30 pega o dia já fechado. O GitHub só dispara agendamentos a partir do
+# branch padrão e pode atrasar alguns minutos em horário de pico.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   ANALYTICS_USER, ANALYTICS_PASS          login do TOTVS Analytics
+#   TELEGRAM_TOKEN, TELEGRAM_CHAT_ID        bot do Telegram
+#   TURSO_DATABASE_URL, TURSO_AUTH_TOKEN    banco (os mesmos do Streamlit Cloud)
+#
+# O repositório é público: logs e artefatos dos runs também. O script só loga
+# contagens; prints da tela (debug) só sobem quando o disparo manual pede.
+name: Extração TOTVS Analytics
+
+on:
+  schedule:
+    - cron: '30 10-22/2 * * 1-6'
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: "Salvar prints da tela como artefato (ATENÇÃO: repo público — quem tem conta no GitHub consegue baixar)"
+        type: boolean
+        default: false
+
+# Um run por vez: dois uploads simultâneos no mesmo banco confundiriam o
+# "upload anterior" da conta de entradas.
+concurrency:
+  group: extracao-totvs
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  extracao:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Dependências Python
+        run: |
+          pip install -r requirements.txt
+          pip install playwright
+
+      - name: Dependências do Chromium (sistema)
+        run: playwright install-deps chromium
+
+      - name: Chromium
+        run: playwright install chromium
+
+      # Réplica local do Turso entre runs: o sync só baixa o que mudou.
+      # Se ela vier inválida, o script apaga e baixa de novo.
+      - name: Réplica do banco (cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            camda_local.db
+            camda_local.db-*
+          key: replica-turso-${{ github.run_id }}
+          restore-keys: replica-turso-
+
+      - name: Extrair, subir e avisar
+        env:
+          ANALYTICS_USER: ${{ secrets.ANALYTICS_USER }}
+          ANALYTICS_PASS: ${{ secrets.ANALYTICS_PASS }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          EXTRACAO_DEBUG: ${{ inputs.debug && '1' || '' }}
+        run: python extracao_totvs.py
+
+      - name: Prints da tela (só com debug)
+        if: always() && inputs.debug
+        uses: actions/upload-artifact@v4
+        with:
+          name: extracao-debug-${{ github.run_id }}
+          path: extracao_debug/
+          retention-days: 3
+          if-no-files-found: ignore

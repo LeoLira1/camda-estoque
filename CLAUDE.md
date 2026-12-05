@@ -189,6 +189,29 @@ antemão em vez de redescobri-las:
   resumo operacional à direita) — breakpoints em 980px e 720px. Se mudar o
   conteúdo do header, reveja esses paddings.
 
+## Entradas e extração automática do TOTVS
+
+- **Entrada = saldo novo − saldo anterior + vendas do período entre os dois uploads.**
+  `detectar_e_registrar_variacoes` grava em `variacao_estoque` as colunas
+  `vendido_periodo` e `entrada` (chegou 100 e vendeu 30 no meio do caminho → delta
+  +70, entrada 100; chegou 20 e vendeu 30 → delta −10, entrada 20, e a linha é
+  gravada mesmo com delta 0). Quem lê entrada usa `_SQL_ENTRADA` (linha antiga ou
+  upload só de estoque = `delta > 0`). Espelho no camda-mcp: `sqlEntrada` em
+  `abas.ts` — mude os dois juntos. Saída sem venda continua em
+  `checar_saidas_sem_venda`.
+- O vendido do período sai de `vendas_desde_upload_anterior`: `vendas_historico`
+  guarda a venda ACUMULADA do dia (o upload parcial substitui), então o período é
+  acumulado novo − gravado para o dia, mais dias inteiros no meio. Por isso
+  `upload_parcial` recebe `data_ref` (a mesma data de `save_vendas_historico`) e
+  roda ANTES dele. Zerados da planilha de vendas viram saída (como os ausentes).
+- `extracao_totvs.py` + `.github/workflows/extracao.yml`: a cada 2 h (seg–sáb,
+  7h30–19h30) exporta o dashboard do TOTVS Analytics, sobe como "Parcial (vendas)" com
+  `agora`/`data_ref` explícitos e avisa no Telegram. Ele carrega as funções do
+  app pelo `ast` (tudo antes de `_wd_dash = ...`, pulando a UI de nível de
+  módulo): não renomeie `_wd_dash` nem as funções de `NECESSARIAS` sem ajustar o
+  script. Teste do upload sem navegador: `python extracao_totvs.py --xlsx a.xlsx
+  --sem-telegram` (sem credenciais do Turso, vai para o `camda_local.db`).
+
 ## Histórico de lotes (`lotes_historico.py`)
 
 - `validade_lotes` é apagada a cada upload; `lotes_historico` (PK filial+produto+lote)
