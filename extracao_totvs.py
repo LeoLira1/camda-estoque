@@ -31,6 +31,20 @@ O QUE FAZ
    Sem mudança, não manda nada. Falha (login, timeout, planilha vazia) manda
    um aviso curto e sai com código 1.
 
+MODO --estoque (ESTOQUE VERTICAL, 1x por dia às 22h — extracao_estoque.yml)
+--------------------------------------------------------------------------
+Dashboard "06.2.CAMDA BI - Estoque", aba "Estoque - Vertical", relatório
+"CAMDA - ESTOQUE COM CUSTO VERTICAL" (LOCAL | Código | Produto | QUANTIDADE |
+CUSTO UNITÁRIO). Mesmo login e mesmo export, mas SEM filtro: a aba sempre mostra
+a última carga do TOTVS e é exportada como está (nada de page.route nem troca
+de data). A aba é achada pelo TÍTULO na API de metadados do GoodData.
+Sobe pelo MESMO caminho do upload manual "Parcial (estoque)" com a caixinha
+"Dar baixa nos ausentes" marcada: pd.read_excel → parse_parcial_estoque →
+upload_parcial_estoque(zerar_ausentes=True) → mapa → sync → alertas. Não grava
+vendas. Trava de segurança: se a planilha deixaria muitos produtos ausentes
+(export cortado), não sobe nada e avisa. Telegram só com chegadas, saídas sem
+venda e falha. Hash próprio em app_meta.totvs_estoque_hash.
+
 COMO O APP É CARREGADO
 ----------------------
 app_turso.py é um script Streamlit: importá-lo rodaria a tela de login e o
@@ -44,6 +58,8 @@ USO
     python extracao_totvs.py --xlsx arquivo.xlsx  # pula o navegador (teste do upload)
     python extracao_totvs.py --dry-run --xlsx a.xlsx   # só lê a planilha, não grava
     python extracao_totvs.py --debug              # salva prints/HTML em extracao_debug/
+    python extracao_totvs.py --estoque            # estoque vertical (sem filtro de data)
+    python extracao_totvs.py --estoque --xlsx a.xlsx --sem-telegram   # teste do upload
 
 Variáveis: ANALYTICS_USER, ANALYTICS_PASS, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID,
 TURSO_DATABASE_URL, TURSO_AUTH_TOKEN (sem as duas do Turso o app cai no
@@ -118,6 +134,12 @@ RE_URL_EXPORT = re.compile(r"/gdc/.*(export|execute/raw)", re.I)
 # O que é interceptado para trocar a data: o export e o executionContext que o
 # dashboard clássico cria antes do export (é ele que leva os filtros).
 RE_URL_FILTROS = re.compile(r"/gdc/.*(export|execute/raw|executionContexts)", re.I)
+
+# Estoque vertical: dashboard e aba achados pelo título (comparação sem acento,
+# maiúsculas, espaços colapsados); o relatório da aba, pelo título também.
+ESTOQUE_DASHBOARD = "06.2.CAMDA BI - Estoque"
+ESTOQUE_ABA = "Estoque - Vertical"
+RE_ESTOQUE_RELATORIO = re.compile(r"ESTOQUE\s+COM\s+CUSTO\s+VERTICAL", re.I)
 
 # Filtro PERÍODO na tela: o botão mostra a data ("4 Dez 2026").
 MESES_PT = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
@@ -197,6 +219,7 @@ NECESSARIAS = (
     "save_vendas_historico", "sync_quantidades_from_estoque", "_GRUPO_MAP",
     "_registrar_alertas_1x_dia", "checar_saidas_sem_venda", "_bp_fmt_qtd",
     "_SQL_ENTRADA", "_TOL_SAIDA_VENDA", "_codigo_key", "_meta_get", "_meta_set",
+    "parse_parcial_estoque", "upload_parcial_estoque", "detectar_ausentes_na_planilha",
 )
 META_ATUALIZADO = "totvs_atualizado_em"  # app_meta: "Última atualização" do último upload (só log)
 # app_meta: impressão digital da planilha do último upload. O campo "Última
@@ -204,6 +227,13 @@ META_ATUALIZADO = "totvs_atualizado_em"  # app_meta: "Última atualização" do 
 # baixou com o campo parado em 10:55), então quem decide se há novidade é o
 # CONTEÚDO da planilha: dia + código, vendido e estoque de cada produto.
 META_HASH = "totvs_planilha_hash"
+# app_meta: impressão digital da última planilha do ESTOQUE VERTICAL que subiu
+# (separada da das vendas: são relatórios diferentes).
+META_HASH_ESTOQUE = "totvs_estoque_hash"
+# Trava do zerar ausentes: mais que isso some de uma vez = export cortado, não
+# baixa de estoque. Vale o maior dos dois (mínimo absoluto e fração do estoque).
+AUSENTES_MAX_ABS = 40
+AUSENTES_MAX_FRAC = 0.15
 
 
 def _inicio_dashboard(node) -> bool:
@@ -473,6 +503,46 @@ def login(nav: Navegador, usuario: str, senha: str) -> None:
     raise ExtracaoErro("login", "usuário/senha recusados ou login não concluiu em 60 s")
 
 
+def _norm_titulo(t: str) -> str:
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(t or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", t).strip().upper()
+
+
+def _get_json(page, caminho: str) -> dict:
+    r = page.request.get(BASE_URL + caminho, headers={"Accept": "application/json"}, timeout=60_000)
+    if not r.ok:
+        raise ExtracaoErro("dashboard", f"metadados do TOTVS responderam HTTP {r.status}")
+    return r.json()
+
+
+def url_aba_estoque(page) -> str:
+    """URL da aba "Estoque - Vertical" do dashboard de estoque, pelos títulos
+    (API de metadados do GoodData clássico). Nada de ID fixo: se a TOTVS
+    recriar o dashboard com o mesmo nome, continua funcionando."""
+    alvo_dash, alvo_aba = _norm_titulo(ESTOQUE_DASHBOARD), _norm_titulo(ESTOQUE_ABA)
+    entradas = (_get_json(page, f"/gdc/md/{WORKSPACE}/query/projectdashboards")
+                .get("query", {}).get("entries", []))
+    dash = [e for e in entradas if _norm_titulo(e.get("title")) == alvo_dash]
+    if not dash:
+        dash = [e for e in entradas if alvo_dash in _norm_titulo(e.get("title"))]
+    if not dash:
+        raise ExtracaoErro("dashboard", f"dashboard '{ESTOQUE_DASHBOARD}' não encontrado "
+                           f"({len(entradas)} dashboards no workspace)")
+    link = dash[0]["link"]
+    abas = (_get_json(page, link).get("projectDashboard", {})
+            .get("content", {}).get("tabs", []))
+    aba = [t for t in abas if _norm_titulo(t.get("title")) == alvo_aba]
+    if not aba:
+        aba = [t for t in abas if "VERTICAL" in _norm_titulo(t.get("title"))]
+    if not aba:
+        raise ExtracaoErro("dashboard", f"aba '{ESTOQUE_ABA}' não encontrada ({len(abas)} abas)")
+    obj = link.rstrip("/").rsplit("/", 1)[-1]
+    log.info("estoque vertical: dashboard obj %s, aba %s", obj, aba[0]["identifier"])
+    return (f"{BASE_URL}/#s=/gdc/workspaces/{WORKSPACE}|workspaceDashboardPage|"
+            f"/gdc/md/{WORKSPACE}/obj/{obj}|{aba[0]['identifier']}")
+
+
 def _baixar_resultado(page, uri: str) -> bytes | None:
     """Polling do resultado do export (202 = ainda gerando)."""
     url = uri if uri.startswith("http") else BASE_URL + uri
@@ -710,12 +780,27 @@ _JS_ATUALIZADO = """() => {
 }"""
 
 
+# Índice do relatório cujo título casa com a regex (o do estoque vertical).
+_JS_RELATORIO_POR_TITULO = """([sel, padrao]) => {
+  const re = new RegExp(padrao, 'i');
+  let achou = -1;
+  document.querySelectorAll(sel).forEach((w, i) => {
+    if (achou >= 0 || w.offsetParent === null) return;
+    const t = w.querySelector('.yui3-c-reportdashboardwidget-reportLabel, .yui3-c-reportdashboardwidget-reportLink');
+    if (t && re.test((t.getAttribute('title') || '') + ' ' + (t.textContent || ''))) achou = i;
+  });
+  return achou;
+}"""
+
+
 class SemNovidade(Exception):
     """O TOTVS não atualizou os dados desde o último upload."""
 
 
 def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool,
-                  ultimo: str = "", info: dict | None = None) -> bytes:
+                  ultimo: str = "", info: dict | None = None, estoque: bool = False) -> bytes:
+    """estoque=True: aba Estoque - Vertical, exportada como está (sem filtro de
+    data, sem interceptar nada)."""
     from playwright.sync_api import TimeoutError as PwTimeout
     from playwright.sync_api import sync_playwright
 
@@ -770,8 +855,12 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool,
         page.on("response", ao_responder)
         try:
             login(nav, usuario, senha)
-            page.route(RE_URL_FILTROS, interceptar)
-            page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=TIMEOUT_PAGINA_MS)
+            if estoque:
+                url = url_aba_estoque(page)
+            else:
+                url = DASHBOARD_URL
+                page.route(RE_URL_FILTROS, interceptar)
+            page.goto(url, wait_until="domcontentloaded", timeout=TIMEOUT_PAGINA_MS)
             try:
                 page.wait_for_load_state("networkidle", timeout=TIMEOUT_PAGINA_MS)
             except PwTimeout:
@@ -784,30 +873,41 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool,
             page.wait_for_timeout(3000)
             idx = page.evaluate(_JS_MAIOR_RELATORIO, SEL_RELATORIO)
             nav.foto("dashboard")
-            try:
-                atualizado = (page.evaluate(_JS_ATUALIZADO) or "").strip()
-            except Exception:
-                atualizado = ""
-            if info is not None:
-                info["atualizado"] = atualizado
-            log.info("TOTVS: última atualização %s", atualizado or "(não encontrada na tela)")
-            if atualizado and atualizado == ultimo:
-                raise SemNovidade(atualizado)
-            # PERÍODO: o dashboard guarda a última data escolhida (amanhã ainda
-            # mostraria hoje). Se não é hoje, troca por cliques para "Hoje".
-            periodo_ok = periodo_e_hoje(periodo_na_tela(page, dia), dia)
-            if not periodo_ok:
-                periodo_ok = selecionar_hoje(nav, dia, diag)
-                idx = page.evaluate(_JS_MAIOR_RELATORIO, SEL_RELATORIO)
-            elif debug:  # só para aprender a tela do filtro: abre, fotografa e fecha
-                b = nav.visivel([SEL_FILTRO_DATA], timeout_ms=2_000)
-                if b is not None:
-                    b.click()
-                    page.wait_for_timeout(1500)
-                    nav.foto("filtro_data_aberto_so_olhar")
-                    page.keyboard.press("Escape")
-                    page.mouse.click(5, 600)  # clique fora fecha o overlay do YUI
-                    page.wait_for_timeout(800)
+            if estoque:
+                # Sem filtro nenhum: a aba mostra a última carga do TOTVS e é
+                # exportada como está. O relatório certo é achado pelo título.
+                por_titulo = page.evaluate(_JS_RELATORIO_POR_TITULO,
+                                           [SEL_RELATORIO, RE_ESTOQUE_RELATORIO.pattern])
+                log.info("relatório do estoque vertical %s", "achado pelo título" if por_titulo >= 0
+                         else "não achado pelo título — usando o maior da aba")
+                if por_titulo >= 0:
+                    idx = por_titulo
+                periodo_ok = True
+            else:
+                try:
+                    atualizado = (page.evaluate(_JS_ATUALIZADO) or "").strip()
+                except Exception:
+                    atualizado = ""
+                if info is not None:
+                    info["atualizado"] = atualizado
+                log.info("TOTVS: última atualização %s", atualizado or "(não encontrada na tela)")
+                if atualizado and atualizado == ultimo:
+                    raise SemNovidade(atualizado)
+                # PERÍODO: o dashboard guarda a última data escolhida (amanhã ainda
+                # mostraria hoje). Se não é hoje, troca por cliques para "Hoje".
+                periodo_ok = periodo_e_hoje(periodo_na_tela(page, dia), dia)
+                if not periodo_ok:
+                    periodo_ok = selecionar_hoje(nav, dia, diag)
+                    idx = page.evaluate(_JS_MAIOR_RELATORIO, SEL_RELATORIO)
+                elif debug:  # só para aprender a tela do filtro: abre, fotografa e fecha
+                    b = nav.visivel([SEL_FILTRO_DATA], timeout_ms=2_000)
+                    if b is not None:
+                        b.click()
+                        page.wait_for_timeout(1500)
+                        nav.foto("filtro_data_aberto_so_olhar")
+                        page.keyboard.press("Escape")
+                        page.mouse.click(5, 600)  # clique fora fecha o overlay do YUI
+                        page.wait_for_timeout(800)
             diag["periodo_na_tela_e_hoje"] = periodo_ok
             if idx < 0:
                 raise ExtracaoErro("dashboard", "relatório não apareceu no dashboard")
@@ -854,8 +954,11 @@ def exportar_xlsx(usuario: str, senha: str, dia: date, debug: bool,
                 raise ExtracaoErro("export", "o export não começou (nenhuma requisição de export)")
             if not conteudo or conteudo[:2] != b"PK":
                 raise ExtracaoErro("export", "o arquivo baixado não é um XLSX")
-            log.info("XLSX baixado: %d bytes; filtro de data trocado no export: %d; "
-                     "PERÍODO da tela = hoje: %s", len(conteudo), estado["reescritas"], periodo_ok)
+            if estoque:
+                log.info("XLSX do estoque vertical baixado: %d bytes", len(conteudo))
+            else:
+                log.info("XLSX baixado: %d bytes; filtro de data trocado no export: %d; "
+                         "PERÍODO da tela = hoje: %s", len(conteudo), estado["reescritas"], periodo_ok)
             return conteudo
         except PwTimeout as e:
             nav.foto("timeout")
@@ -964,6 +1067,70 @@ def subir_planilha(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool,
     return {"agora": agora, "produtos": len(result)}
 
 
+def subir_estoque(app: dict, xlsx: Path, agora_dt: datetime, dry_run: bool) -> dict:
+    """Estoque vertical pelo MESMO caminho do upload manual "Parcial (estoque)"
+    com "Dar baixa nos ausentes" marcado: pd.read_excel(sheet 0, sem cabeçalho)
+    → parse_parcial_estoque → upload_parcial_estoque(zerar_ausentes=True) →
+    mapa do rack → sync → alertas. Não grava vendas (o manual também não)."""
+    import pandas as pd
+    agora = agora_dt.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        df_raw = pd.read_excel(xlsx, sheet_name=0, header=None)
+    except Exception as e:
+        raise ExtracaoErro("planilha", f"planilha ilegível ({type(e).__name__})")
+    ok, result = app["parse_parcial_estoque"](df_raw)
+    if not ok:
+        _descrever_planilha(xlsx)
+        raise ExtracaoErro("planilha", str(result)[:200])
+    codigos = [str(r["codigo"]) for r in result]
+    log.info("planilha do estoque: %d linhas, %d códigos distintos, %d sem código (AUTO_)",
+             len(result), len(set(codigos)), sum(c.startswith("AUTO_") for c in codigos))
+    if dry_run:
+        return {"agora": agora, "produtos": len(result)}
+
+    conn = _conectar(app)
+    # Impressão digital das células como vieram (sem arredondar: 49.59 ≠ 49).
+    impressao = hashlib.sha256(
+        json.dumps(df_raw.astype(str).values.tolist(), ensure_ascii=False).encode()
+    ).hexdigest()
+    if app["_meta_get"](conn, META_HASH_ESTOQUE) == impressao:  # réplica local: grátis
+        log.info("planilha do estoque igual à do último upload: nada a fazer")
+        return {"agora": agora, "produtos": len(result), "sem_novidade": True}
+
+    # Trava: o zerar ausentes é automático aqui, então um export cortado
+    # zeraria meio estoque. Muito ausente de uma vez = não sobe nada.
+    ausentes = app["detectar_ausentes_na_planilha"](result, conn)
+    n_saldo = int(conn.execute(
+        "SELECT COUNT(*) FROM estoque_mestre WHERE qtd_sistema > 0").fetchone()[0] or 0)
+    limite = max(AUSENTES_MAX_ABS, int(n_saldo * AUSENTES_MAX_FRAC))
+    log.info("ausentes na planilha (vão zerar): %d de %d com saldo (limite %d)",
+             len(ausentes), n_saldo, limite)
+    if len(ausentes) > limite:
+        raise ExtracaoErro(
+            "trava", f"{len(ausentes)} de {n_saldo} produtos sumiram da planilha — "
+            "parece export incompleto; nada foi enviado ao estoque")
+
+    ok_up, msg = app["upload_parcial_estoque"](
+        result, do_sync=False, zerar_ausentes=True, agora=agora,
+    )
+    if not ok_up:
+        raise ExtracaoErro("upload", re.sub(r"<[^>]+>", "", str(msg))[:200])
+    conn = app["get_db"]()
+    app["_meta_set"](conn, META_HASH_ESTOQUE, impressao)
+    conn.commit()
+    try:
+        app["sync_quantidades_from_estoque"](app["get_db"]())
+    except Exception as e:
+        log.warning("mapa do rack não sincronizado: %s", type(e).__name__)
+    app["sync_db"]()
+    try:  # mesmo efeito do pop("alertas_cache") do upload pela tela
+        app["_registrar_alertas_1x_dia"](forcar=True)
+    except Exception as e:
+        log.warning("alertas não registrados: %s", type(e).__name__)
+    log.info("upload do estoque ok (%s)", agora)
+    return {"agora": agora, "produtos": len(result)}
+
+
 def _nome(produto: str) -> str:
     p = str(produto or "").strip()
     return p.split(" - ", 1)[-1] if " - " in p else p
@@ -1063,6 +1230,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="só lê a planilha; não grava nem avisa")
     ap.add_argument("--debug", action="store_true", help="salva prints e requisições em extracao_debug/")
     ap.add_argument("--sem-telegram", action="store_true", help="imprime a mensagem em vez de enviar")
+    ap.add_argument("--estoque", action="store_true",
+                    help="estoque vertical (aba Estoque - Vertical, sem filtro de data)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     debug = args.debug or os.environ.get("EXTRACAO_DEBUG", "").lower() in ("1", "true", "yes")
@@ -1074,6 +1243,7 @@ def main() -> int:
             enviar_telegram(texto)
 
     agora_dt = datetime.now(tz=BRT).replace(microsecond=0)
+    titulo_falha = "Extração estoque falhou" if args.estoque else "Extração TOTVS falhou"
     info: dict = {}
     etapa = "início"
     try:
@@ -1091,7 +1261,8 @@ def main() -> int:
             # Réplica local em dia; ler app_meta dela não gasta a cota do Turso.
             ultimo = ""  # o horário do TOTVS não decide mais (ver META_HASH)
             try:
-                conteudo = exportar_xlsx(usuario, senha, agora_dt.date(), debug, ultimo, info)
+                conteudo = exportar_xlsx(usuario, senha, agora_dt.date(), debug, ultimo, info,
+                                         estoque=args.estoque)
             except SemNovidade as e:
                 log.info("TOTVS não atualizou desde o último upload (%s): nada a fazer", e)
                 return 0
@@ -1099,7 +1270,10 @@ def main() -> int:
             xlsx.write_bytes(conteudo)
         etapa = "upload"
         try:
-            res = subir_planilha(app, xlsx, agora_dt, args.dry_run, info.get("atualizado", ""))
+            if args.estoque:
+                res = subir_estoque(app, xlsx, agora_dt, args.dry_run)
+            else:
+                res = subir_planilha(app, xlsx, agora_dt, args.dry_run, info.get("atualizado", ""))
         finally:
             if not args.xlsx:
                 xlsx.unlink(missing_ok=True)
@@ -1110,6 +1284,8 @@ def main() -> int:
             return 0
         etapa = "resumo"
         vendidos, entradas, saidas = montar_resumo(app, res["agora"])
+        if args.estoque:
+            vendidos = []  # o estoque vertical não traz venda: só chegada e saída
         log.info("resumo: %d vendido(s), %d entrada(s), %d saída(s) sem venda",
                  len(vendidos), len(entradas), len(saidas))
         if vendidos or entradas or saidas:
@@ -1117,13 +1293,13 @@ def main() -> int:
         return 0
     except ExtracaoErro as e:
         log.error("falhou em %s: %s", e.etapa, e.msg)
-        avisar(f"⚠️ <b>Extração TOTVS falhou</b> ({html.escape(e.etapa)} · {agora_dt:%d/%m %H:%M})\n"
+        avisar(f"⚠️ <b>{titulo_falha}</b> ({html.escape(e.etapa)} · {agora_dt:%d/%m %H:%M})\n"
                f"{html.escape(e.msg[:300])}")
         return 1
     except Exception as e:
         log.exception("erro inesperado em %s", etapa)
         primeira = (str(e).splitlines() or [""])[0][:200]
-        avisar(f"⚠️ <b>Extração TOTVS falhou</b> ({html.escape(etapa)} · {agora_dt:%d/%m %H:%M})\n"
+        avisar(f"⚠️ <b>{titulo_falha}</b> ({html.escape(etapa)} · {agora_dt:%d/%m %H:%M})\n"
                f"{html.escape(type(e).__name__)}: {html.escape(primeira)}")
         return 1
 

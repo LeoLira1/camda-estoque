@@ -220,6 +220,28 @@ antemão em vez de redescobri-las:
   módulo): não renomeie `_wd_dash` nem as funções de `NECESSARIAS` sem ajustar o
   script. Teste do upload sem navegador: `python extracao_totvs.py --xlsx a.xlsx
   --sem-telegram` (sem credenciais do Turso, vai para o `camda_local.db`).
+- **Estoque vertical (`--estoque`, `.github/workflows/extracao_estoque.yml`, todo dia
+  22h BRT = cron `0 1 * * *`).** Dashboard "06.2.CAMDA BI - Estoque", aba "Estoque -
+  Vertical", achados pelo TÍTULO na API de metadados (`url_aba_estoque`; o relatório
+  pelo título "ESTOQUE COM CUSTO VERTICAL"). Sem filtro e sem `page.route`: exporta como
+  está. Sobe pelo caminho do manual "Parcial (estoque)" com "Dar baixa nos ausentes"
+  marcado: `parse_parcial_estoque` → `upload_parcial_estoque(zerar_ausentes=True,
+  agora=…)` → mapa → sync → alertas; não grava vendas (entrada = `max(delta, 0)`).
+  Trava: mais de `max(40, 15% dos com saldo)` ausentes de uma vez = export cortado, não
+  sobe nada e avisa. Hash próprio em `app_meta.totvs_estoque_hash`. Telegram só
+  chegadas, saídas sem venda e falha. `concurrency: extracao-totvs` é o MESMO grupo do
+  `extracao.yml` — não separe. Se o cron não disparar (o do `extracao.yml` nunca
+  disparou sozinho), o plano B é o cron-job.org chamando `POST /repos/LeoLira1/
+  camda-estoque/actions/workflows/extracao_estoque.yml/dispatches` (`{"ref":"main"}`)
+  com token fine-grained do usuário (só este repo, Actions: write) — o token fica só no
+  cron-job.org. A planilha (aba 1; a aba 2 é a data de atualização, fora do hash) vem
+  só da filial CAMDA-QUIRINOPOLIS e agrupada por LOCAL (PADRAO, DANIFICADO): o
+  `parse_parcial_estoque` SOMA as linhas do mesmo código (danificado é estoque) — vale
+  para o upload manual também. Quantidade vira `int` depois da soma (49,59 m → 49),
+  igual ao parser de vendas: mudar só um dos dois faria o saldo oscilar. Teste local:
+  `python extracao_totvs.py --estoque --xlsx a.xlsx --sem-telegram` (num
+  `camda_local.db` novo, crie antes a `inventario_cicli` com
+  `inventario_ciclico_tab._ensure_inventario_cicli`: quem cria é a aba).
 
 ## Histórico de lotes (`lotes_historico.py`)
 

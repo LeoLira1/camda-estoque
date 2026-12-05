@@ -7327,7 +7327,11 @@ def parse_parcial_estoque(df_raw: pd.DataFrame) -> tuple:
     cod_vals = df[col_cod].tolist() if col_cod else [None] * len(df)
     nota_vals = df[col_nota].tolist() if col_nota else [None] * len(df)
 
-    records = []
+    # O relatório vertical (CAMDA - ESTOQUE COM CUSTO VERTICAL) agrupa por LOCAL
+    # (PADRAO, DANIFICADO…): o mesmo código vem em mais de uma linha e o saldo
+    # do produto é a SOMA delas (danificado também é estoque da CAMDA). A soma é
+    # feita no valor da planilha, antes do int().
+    por_codigo: dict = {}
     for produto_raw, raw_val, cod_raw, nota_raw_val in zip(prod_vals, qtd_vals, cod_vals, nota_vals):
         produto = str(produto_raw).strip()
         if not produto or produto.upper() in ("NAN", "NONE", "SUM", "ROLLUP", "TOTAL", "PRODUTO"):
@@ -7336,8 +7340,8 @@ def parse_parcial_estoque(df_raw: pd.DataFrame) -> tuple:
         try:
             if raw_val is None or pd.isna(raw_val):
                 continue
-            qtd_sistema = int(float(raw_val))
-            if qtd_sistema < 0:
+            qtd_val = float(raw_val)
+            if qtd_val < 0:
                 continue
         except (ValueError, TypeError):
             continue
@@ -7356,8 +7360,19 @@ def parse_parcial_estoque(df_raw: pd.DataFrame) -> tuple:
             if nv.upper() not in ("NAN", "NONE", "") and not _RE_ONLY_NUMBER.match(nv):
                 nota_raw = nv
 
+        item = por_codigo.get(codigo)
+        if item is None:
+            por_codigo[codigo] = {"produto": produto, "qtd": qtd_val, "nota": nota_raw}
+        else:
+            item["qtd"] += qtd_val
+            item["nota"] = item["nota"] or nota_raw
+
+    records = []
+    for codigo, item in por_codigo.items():
+        produto = item["produto"]
+        qtd_sistema = int(item["qtd"] + 1e-9)
         categoria = classify_product(produto)
-        qtd_fisica, diferenca, obs, status = parse_annotation(nota_raw, qtd_sistema)
+        qtd_fisica, diferenca, obs, status = parse_annotation(item["nota"], qtd_sistema)
 
         records.append({
             "codigo": codigo,
@@ -7692,7 +7707,7 @@ def detectar_ausentes_na_planilha(records: list, conn) -> list:
 
 
 def upload_parcial_estoque(records: list, do_sync: bool = True,
-                           zerar_ausentes: bool = False) -> tuple:
+                           zerar_ausentes: bool = False, agora: str = None) -> tuple:
     """Mini mestre — atualiza apenas quantidades dos produtos da planilha.
     Não mexe em vendas nem reposição.
 
@@ -7704,11 +7719,15 @@ def upload_parcial_estoque(records: list, do_sync: bool = True,
     dispara o alerta de possível transferência e a entrada na contagem) e sai
     do estoque_mestre. Quem liga isso é a confirmação explícita do usuário no
     upload, porque num recorte de verdade isso apagaria todo o resto.
+
+    agora: timestamp do upload ("YYYY-MM-DD HH:MM:SS", Brasília). Padrão:
+    datetime.now(). A extração do estoque vertical (extracao_totvs.py
+    --estoque) passa explícito.
     """
     try:
         _t0 = time.perf_counter()
         conn = get_db()
-        now = datetime.now(tz=_BRT).strftime("%Y-%m-%d %H:%M:%S")
+        now = agora or datetime.now(tz=_BRT).strftime("%Y-%m-%d %H:%M:%S")
 
         # Remover produtos ignorados antes de inserir no banco
         records = [r for r in records if not _is_produto_ignorado(r.get("produto", ""))]
@@ -7909,6 +7928,10 @@ def upload_parcial_estoque(records: list, do_sync: bool = True,
             )
         return (True, " · ".join(parts))
     except Exception as e:
+        try:  # conexão compartilhada: não deixa transação de escrita aberta
+            get_db().rollback()
+        except Exception:
+            pass
         return (False, f"❌ Erro: {_msg_erro_banco(e)}")
 
 
