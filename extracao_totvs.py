@@ -998,12 +998,10 @@ def montar_resumo(app: dict, agora: str) -> tuple:
 
 
 # Primeira palavra que só diz o tipo do produto: sai do nome curto.
-_TIPOS = {
+_TIPOS = {  # só tipos que não fazem parte do nome (ÓLEO/ADUBO/REGULADOR ficam)
     "HERBICIDA", "INSETICIDA", "FUNGICIDA", "ADJUVANTE", "ACARICIDA", "NEMATICIDA",
-    "FERTILIZANTE", "FOLIAR", "ADUBO", "ESPALHANTE", "OLEO", "ÓLEO", "INOCULANTE",
-    "SEMENTE", "SEMENTES", "FORMICIDA", "CUPINICIDA", "MOLUSCICIDA", "BACTERICIDA",
-    "REGULADOR", "ANTIBIOTICO", "ANTIBIÓTICO", "VERMIFUGO", "VERMÍFUGO", "VACINA",
-    "CARRAPATICIDA", "SAL", "RACAO", "RAÇÃO",
+    "FORMICIDA", "CUPINICIDA", "MOLUSCICIDA", "BACTERICIDA", "CARRAPATICIDA",
+    "ESPALHANTE", "INOCULANTE",
 }
 _RE_EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
 
@@ -1033,11 +1031,11 @@ def formatar_mensagem(app: dict, agora: str, vendidos: list, entradas: list, sai
     aparece cortada na pulseira (Mi Band), então nada de cabeçalho antes."""
     linhas = []
     for v in vendidos:
-        linhas.append(f"🛒 {_nome_curto(v['produto'])} · {_qtd(app, v['produto'], v['vendido'], False)}")
+        linhas.append(f"🛒 Vendeu {_qtd(app, v['produto'], v['vendido'], False)} · {_nome_curto(v['produto'])}")
     for e in entradas:
-        linhas.append(f"📥 {_nome_curto(e['produto'])} · chegou {_qtd(app, e['produto'], e['entrada'], True)}")
+        linhas.append(f"📥 Chegou {_qtd(app, e['produto'], e['entrada'], True)} · {_nome_curto(e['produto'])}")
     for s in saidas:
-        linhas.append(f"⚠️ {_nome_curto(s['produto'])} · {_qtd(app, s['produto'], s['sem_venda'], True)} sem venda")
+        linhas.append(f"⚠️ Saiu sem venda {_qtd(app, s['produto'], s['sem_venda'], True)} · {_nome_curto(s['produto'])}")
     return html.escape("\n".join(linhas))
 
 
