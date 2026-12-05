@@ -212,8 +212,9 @@ antemão em vez de redescobri-las:
 - `extracao_totvs.py` + `.github/workflows/extracao.yml`: de hora em hora (seg–sáb,
   7h30–19h30; pula o upload se a "Última atualização" do TOTVS é a mesma do último, marca
   `totvs_atualizado_em` em `app_meta`) exporta o dashboard do TOTVS Analytics, sobe como "Parcial (vendas)" com
-  `agora`/`data_ref` explícitos e avisa no Telegram (texto simples, uma linha por produto com o
-  NOME primeiro — o usuário lê na pulseira: 🛒 vendido no período, 📥 entrada, ⚠️ saída sem venda). Ele carrega as funções do
+  `agora`/`data_ref` explícitos e avisa no Telegram (texto simples, uma linha curta por produto
+  — o usuário lê na pulseira: "🛒 Vendeu 8 baldes · ROUNDUP…", "📥 Chegou…", "⚠️ Saiu sem venda…";
+  a palavra vem na frente para não confundir venda com chegada). Ele carrega as funções do
   app pelo `ast` (tudo antes de `_wd_dash = ...`, pulando a UI de nível de
   módulo): não renomeie `_wd_dash` nem as funções de `NECESSARIAS` sem ajustar o
   script. Teste do upload sem navegador: `python extracao_totvs.py --xlsx a.xlsx
