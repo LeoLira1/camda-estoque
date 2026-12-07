@@ -204,6 +204,14 @@ antemão em vez de redescobri-las:
   70, sistema separado — nunca conte como estoque da CAMDA. Espelho no camda-mcp: `sqlEntrada` em
   `abas.ts` — mude os dois juntos. Saída sem venda continua em
   `checar_saidas_sem_venda`.
+- **Venda com saldo parado entra na contagem na hora.** O TOTVS às vezes mostra a
+  venda antes de baixar o saldo (07/12 11:31: 17 vendidos, saldo igual). O
+  `upload_parcial` chama `_incluir_vendas_na_contagem` depois do `popular_contagem`:
+  vendeu e o saldo não mexeu → item pendente com motivo "🛒 Vendeu …" (mesmo upload
+  do aviso do Telegram) e a venda vai para `contagem_vendas_aguardando`. Quando a
+  baixa atrasada chega, `popular_contagem` desconta dali e NÃO reabre o item contado
+  depois da venda (queda ≤ vendido aguardando e `confirmado_em` ≥ registro); só acerta
+  o `qtd_estoque`. Não gera entrada nem mexe em `variacao_estoque`.
 - O vendido do período sai de `vendas_desde_upload_anterior`: `vendas_historico`
   guarda a venda ACUMULADA do dia (o upload parcial substitui), então o período é
   acumulado novo − gravado para o dia, mais dias inteiros no meio. Por isso
