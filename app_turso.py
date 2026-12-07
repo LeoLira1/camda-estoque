@@ -1996,6 +1996,16 @@ def _init_schema(conn):
             registrado_em TEXT NOT NULL
         )
     """)
+    # Vendas que entraram na lista de contagem antes de o TOTVS baixar o saldo
+    # (ver _incluir_vendas_na_contagem): quando a baixa chega, popular_contagem
+    # não reabre o item que já foi contado depois da venda.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS contagem_vendas_aguardando (
+            codigo TEXT PRIMARY KEY,
+            vendido INTEGER NOT NULL DEFAULT 0,
+            registrado_em TEXT NOT NULL
+        )
+    """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS validade_lotes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3192,6 +3202,74 @@ def _incluir_entradas_na_contagem(entradas: list, conn) -> None:
                 (codigo, e["produto"], categoria, qtd_atual, motivo, now),
             )
     _invalidar_cache_contagem()
+
+
+_MOTIVO_VENDA = "🛒 Vendeu"
+
+
+def _incluir_vendas_na_contagem(records: list, vendas_periodo: dict,
+                                estado_atual: dict, conn, now: str) -> int:
+    """Põe na lista de contagem, na hora, o produto que VENDEU mas cujo saldo o
+    TOTVS ainda não baixou (saldo igual ao do upload anterior). É o mesmo
+    upload que manda o "🛒 Vendeu" no Telegram, então o aviso chega e o item
+    já está pendente nos apps de contagem.
+
+    Quem tem saldo diferente já foi reaberto por popular_contagem. A venda fica
+    em contagem_vendas_aguardando: quando o saldo do TOTVS cair (baixa
+    atrasada), popular_contagem não reabre o item contado depois da venda.
+    Devolve quantos itens entraram/voltaram para a lista.
+    """
+    if not vendas_periodo:
+        return 0
+    alvos = []
+    for r in records:
+        cod = r["codigo"]
+        vend = int(vendas_periodo.get(_codigo_key(cod), 0) or 0)
+        if vend <= 0 or cod not in (estado_atual or {}):
+            continue
+        try:
+            parado = int(estado_atual.get(cod) or 0) == int(r["qtd_sistema"] or 0)
+        except (TypeError, ValueError):
+            parado = False
+        if parado:
+            alvos.append((r, vend))
+    if not alvos:
+        return 0
+
+    for r, vend in alvos:
+        cod = r["codigo"]
+        try:
+            qtd_txt = _bp_fmt_qtd(r.get("produto", ""), vend)
+        except Exception:
+            qtd_txt = f"{vend} un."
+        motivo = f"{_MOTIVO_VENDA} {qtd_txt} · TOTVS ainda não baixou o saldo"
+        qtd = int(r["qtd_sistema"] or 0)
+        existe = conn.execute(
+            "SELECT id FROM contagem_itens WHERE codigo = ?", (cod,)
+        ).fetchone()
+        if existe:
+            conn.execute(
+                "UPDATE contagem_itens SET status='pendente', motivo=?, "
+                "qtd_estoque=?, qtd_divergencia=0, registrado_em=? WHERE codigo=?",
+                (motivo, qtd, now, cod),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO contagem_itens (upload_id, codigo, produto, categoria, "
+                "qtd_estoque, status, motivo, qtd_divergencia, registrado_em) "
+                "VALUES (0, ?, ?, ?, ?, 'pendente', ?, 0, ?)",
+                (cod, r.get("produto", ""), r.get("categoria", "") or "OUTROS",
+                 qtd, motivo, now),
+            )
+        conn.execute(
+            "INSERT INTO contagem_vendas_aguardando (codigo, vendido, registrado_em) "
+            "VALUES (?, ?, ?) ON CONFLICT(codigo) DO UPDATE SET "
+            "vendido = contagem_vendas_aguardando.vendido + excluded.vendido, "
+            "registrado_em = excluded.registrado_em",
+            (cod, vend, now),
+        )
+    _invalidar_cache_contagem()
+    return len(alvos)
 
 
 def _incluir_saidas_na_contagem(grupos: list, conn) -> None:
@@ -7639,6 +7717,7 @@ def upload_parcial(records: list, zerados: list = None, do_sync: bool = True,
         n_repo = _detectar_reposicao_batch(records, conn, now)
 
         popular_contagem(records, upload_id, conn, zerados=zerados)
+        n_vend_ct = _incluir_vendas_na_contagem(records, vendas_periodo, estado_atual, conn, now)
 
         conn.commit()
         if do_sync:
@@ -7655,6 +7734,8 @@ def upload_parcial(records: list, zerados: list = None, do_sync: bool = True,
             parts.append(f"🏪 {n_repo} para repor na loja")
         if invalidar_ciclo:
             parts.append(f"🔄 {len(invalidar_ciclo)} voltaram pra contagem (movimentaram)")
+        if n_vend_ct:
+            parts.append(f"🛒 {n_vend_ct} vendidos na lista de contagem (TOTVS ainda sem baixa)")
         return (True, " · ".join(parts))
     except Exception as e:
         return (False, f"❌ Erro: {_msg_erro_banco(e)}")
@@ -7969,10 +8050,25 @@ def popular_contagem(records: list, upload_id: int, conn, zerados: list = None) 
     ph = ",".join(["?"] * len(codigos))
     # codigo -> saldos gravados (pode haver mais de uma linha por código)
     existentes: dict = {}
-    for cod, qtd in conn.execute(
-        f"SELECT codigo, qtd_estoque FROM contagem_itens WHERE codigo IN ({ph})", codigos
+    conferido_em: dict = {}  # codigo -> confirmado_em do item já contado
+    for cod, qtd, st_ci, conf in conn.execute(
+        f"SELECT codigo, qtd_estoque, status, COALESCE(confirmado_em, '') "
+        f"FROM contagem_itens WHERE codigo IN ({ph})", codigos
     ).fetchall():
         existentes.setdefault(cod, []).append(qtd)
+        if st_ci in ("certa", "divergencia") and conf:
+            conferido_em[cod] = max(conferido_em.get(cod, ""), str(conf))
+
+    # Vendas já listadas cujo saldo o TOTVS ainda não tinha baixado.
+    aguardando: dict = {}
+    try:
+        for cod, vend, reg in conn.execute(
+            "SELECT codigo, vendido, registrado_em FROM contagem_vendas_aguardando"
+        ).fetchall():
+            aguardando[cod] = [int(vend or 0), str(reg or "")]
+    except Exception:
+        aguardando = {}
+    aguardando_mudou: dict = {}
 
     def _mudou(antigo, novo) -> bool:
         try:
@@ -7980,15 +8076,41 @@ def popular_contagem(records: list, upload_id: int, conn, zerados: list = None) 
         except (TypeError, ValueError):
             return True
 
-    update_data, insert_data = [], []
+    update_data, insert_data, so_saldo = [], [], []
     for item in itens_novos:
         uid, codigo, produto, categoria, qtd_estoque, status, motivo, qtd_div, reg_em = item
         if codigo in existentes:
             # Saldo igual ao gravado → não mexe em nada.
             if any(_mudou(q, qtd_estoque) for q in existentes[codigo]):
+                ag = aguardando.get(codigo)
+                try:
+                    queda = int(float(max(existentes[codigo]) or 0)) - int(qtd_estoque or 0)
+                except (TypeError, ValueError):
+                    queda = 0
+                if ag and queda > 0:
+                    # É a baixa (atrasada) de uma venda que já entrou na lista.
+                    baixa = min(queda, ag[0])
+                    ag[0] -= baixa
+                    aguardando_mudou[codigo] = ag
+                    if (queda <= baixa and conferido_em.get(codigo, "") >= ag[1]):
+                        # Já foi contado depois da venda: só acerta o saldo.
+                        so_saldo.append((qtd_estoque, codigo))
+                        continue
                 update_data.append((uid, produto, categoria, qtd_estoque, reg_em, codigo, qtd_estoque))
         else:
             insert_data.append(item)
+
+    if so_saldo:
+        conn.executemany(
+            "UPDATE contagem_itens SET qtd_estoque = ? WHERE codigo = ?", so_saldo
+        )
+    for cod, (vend, _reg) in aguardando_mudou.items():
+        if vend <= 0:
+            conn.execute("DELETE FROM contagem_vendas_aguardando WHERE codigo = ?", (cod,))
+        else:
+            conn.execute(
+                "UPDATE contagem_vendas_aguardando SET vendido = ? WHERE codigo = ?", (vend, cod)
+            )
 
     if update_data:
         conn.executemany("""
