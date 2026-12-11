@@ -7787,6 +7787,85 @@ def detectar_ausentes_na_planilha(records: list, conn) -> list:
     return ausentes
 
 
+def _ler_vendas_aguardando(conn, codigos) -> dict:
+    """Lê (SÓ leitura, antes de qualquer escrita do upload) o que
+    _baixar_vendas_aguardando precisa: codigo -> {vendido, registrado_em,
+    qtd_estoque (maior saldo gravado em contagem_itens), confirmado_em}."""
+    out: dict = {}
+    try:
+        for cod, vend, reg in conn.execute(
+            "SELECT codigo, vendido, registrado_em FROM contagem_vendas_aguardando"
+        ).fetchall():
+            if cod in codigos:
+                out[cod] = {"vendido": int(vend or 0), "registrado_em": str(reg or ""),
+                            "qtd_estoque": None, "confirmado_em": ""}
+        if out:
+            ph = ",".join("?" * len(out))
+            for cod, qtd, st_ci, conf in conn.execute(
+                f"SELECT codigo, qtd_estoque, status, COALESCE(confirmado_em, '') "
+                f"FROM contagem_itens WHERE codigo IN ({ph})", list(out)
+            ).fetchall():
+                a = out[cod]
+                try:
+                    q = int(float(qtd or 0))
+                except (TypeError, ValueError):
+                    q = 0
+                a["qtd_estoque"] = q if a["qtd_estoque"] is None else max(a["qtd_estoque"], q)
+                if st_ci in ("certa", "divergencia") and conf:
+                    a["confirmado_em"] = max(a["confirmado_em"], str(conf))
+    except Exception:
+        return {}
+    return out
+
+
+def _baixar_vendas_aguardando(records: list, aguardando: dict, conn, now: str) -> int:
+    """A baixa atrasada de uma venda pode chegar pelo upload de ESTOQUE (o
+    vertical das 22h), que não passa por popular_contagem. Aplica aqui a mesma
+    regra de popular_contagem, só para os códigos com venda aguardando: a queda
+    do saldo consome a venda da fila; se o item já foi contado depois da venda
+    só acerta o saldo, senão volta a pendente sem o aviso 🛒. Sem isso o app de
+    contagem mostrava "sistema 7 − vendeu 1" e mandava contar 6 (a venda era
+    descontada duas vezes). `aguardando` vem de _ler_vendas_aguardando.
+    Devolve quantas vendas aguardando foram baixadas."""
+    if not aguardando:
+        return 0
+    n = 0
+    for r in records:
+        cod = r["codigo"]
+        ag = aguardando.get(cod)
+        if not ag or ag["qtd_estoque"] is None:
+            continue
+        try:
+            novo = int(r["qtd_sistema"] or 0)
+        except (TypeError, ValueError):
+            continue
+        queda = ag["qtd_estoque"] - novo
+        if queda <= 0:
+            continue
+        baixa = min(queda, ag["vendido"])
+        resta = ag["vendido"] - baixa
+        if queda <= baixa and ag["confirmado_em"] >= ag["registrado_em"]:
+            conn.execute(
+                "UPDATE contagem_itens SET qtd_estoque = ? WHERE codigo = ?", (novo, cod)
+            )
+        else:
+            conn.execute(
+                "UPDATE contagem_itens SET status='pendente', motivo='', qtd_estoque=?, "
+                "qtd_divergencia=0, registrado_em=? WHERE codigo=?",
+                (novo, now, cod),
+            )
+        if resta <= 0:
+            conn.execute("DELETE FROM contagem_vendas_aguardando WHERE codigo = ?", (cod,))
+        else:
+            conn.execute(
+                "UPDATE contagem_vendas_aguardando SET vendido = ? WHERE codigo = ?", (resta, cod)
+            )
+        n += 1
+    if n:
+        _invalidar_cache_contagem()
+    return n
+
+
 def upload_parcial_estoque(records: list, do_sync: bool = True,
                            zerar_ausentes: bool = False, agora: str = None) -> tuple:
     """Mini mestre — atualiza apenas quantidades dos produtos da planilha.
@@ -7838,6 +7917,8 @@ def upload_parcial_estoque(records: list, do_sync: bool = True,
         ]
 
         ausentes = detectar_ausentes_na_planilha(records, conn) if zerar_ausentes else []
+        # Leitura antes da 1ª escrita (cota do Turso): vendas aguardando baixa.
+        vendas_aguardando = _ler_vendas_aguardando(conn, _seen)
 
         novos_data, update_data, update_nota_data, touch_only = [], [], [], []
         for r in records:
@@ -7982,6 +8063,8 @@ def upload_parcial_estoque(records: list, do_sync: bool = True,
                 WHERE codigo IN ({ph})
             """, chunk)
 
+        n_baixadas = _baixar_vendas_aguardando(records, vendas_aguardando, conn, now)
+
         conn.commit()
         _t1 = time.perf_counter()
         if do_sync:
@@ -8002,6 +8085,8 @@ def upload_parcial_estoque(records: list, do_sync: bool = True,
             parts.append(f"{n_div} divergências")
         if invalidar_ciclo:
             parts.append(f"🔄 {len(invalidar_ciclo)} voltaram pra contagem (movimentaram)")
+        if n_baixadas:
+            parts.append(f"🛒 {n_baixadas} vendas da contagem baixadas pelo TOTVS")
         if ausentes:
             parts.append(
                 f"🔄 {len(ausentes)} saíram do estoque (ausentes na planilha) — "
