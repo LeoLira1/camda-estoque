@@ -3207,8 +3207,43 @@ def _incluir_entradas_na_contagem(entradas: list, conn) -> None:
 _MOTIVO_VENDA = "🛒 Vendeu"
 
 
+def _quedas_sem_venda_do_dia(conn, codigos, data_ref: str) -> dict:
+    """Queda de saldo do dia que as vendas ainda não explicam, por código.
+
+    O TOTVS às vezes baixa o saldo ANTES de a venda aparecer no relatório de
+    vendas (METSURAM 10/12: 625→623 às 15:31 sem venda; os 2 vendidos só
+    apareceram às 17:31, com o saldo já parado), ou a baixa vem num upload de
+    ESTOQUE no meio (VANTACOR 09/12: 184→4 no manual das 09:24; os 100
+    vendidos apareceram às 10:31). Nos dois casos a venda com saldo parado já
+    está baixada. Conta: soma das quedas do dia − vendas lançadas em linhas sem
+    alta (delta ≤ 0) do dia. Venda que entrou numa linha de entrada (delta > 0)
+    já foi explicada pela entrada. SÓ leitura: chame antes da 1ª escrita.
+    """
+    cods = [c for c in dict.fromkeys(codigos or []) if c]
+    if not cods or not data_ref:
+        return {}
+    out: dict = {}
+    try:
+        for chunk in _chunks(cods, 400):
+            ph = ",".join("?" * len(chunk))
+            for cod, queda, vend in conn.execute(
+                f"SELECT codigo, "
+                f"SUM(CASE WHEN delta < 0 THEN -delta ELSE 0 END), "
+                f"SUM(CASE WHEN delta <= 0 THEN COALESCE(vendido_periodo, 0) ELSE 0 END) "
+                f"FROM variacao_estoque WHERE detectado_em >= ? AND codigo IN ({ph}) "
+                f"GROUP BY codigo", [data_ref, *chunk]
+            ).fetchall():
+                sobra = int(float(queda or 0)) - int(float(vend or 0))
+                if sobra > 0:
+                    out[cod] = sobra
+    except Exception:
+        return {}
+    return out
+
+
 def _incluir_vendas_na_contagem(records: list, vendas_periodo: dict,
-                                estado_atual: dict, conn, now: str) -> int:
+                                estado_atual: dict, conn, now: str,
+                                ja_baixado: dict = None) -> int:
     """Põe na lista de contagem, na hora, o produto que VENDEU mas cujo saldo o
     TOTVS ainda não baixou (saldo igual ao do upload anterior). É o mesmo
     upload que manda o "🛒 Vendeu" no Telegram, então o aviso chega e o item
@@ -3217,6 +3252,8 @@ def _incluir_vendas_na_contagem(records: list, vendas_periodo: dict,
     Quem tem saldo diferente já foi reaberto por popular_contagem. A venda fica
     em contagem_vendas_aguardando: quando o saldo do TOTVS cair (baixa
     atrasada), popular_contagem não reabre o item contado depois da venda.
+    ja_baixado: codigo -> queda do dia ainda sem venda (_quedas_sem_venda_do_dia).
+    A venda abate dela primeiro: o que ela cobre o TOTVS já baixou.
     Devolve quantos itens entraram/voltaram para a lista.
     """
     if not vendas_periodo:
@@ -3232,7 +3269,9 @@ def _incluir_vendas_na_contagem(records: list, vendas_periodo: dict,
         except (TypeError, ValueError):
             parado = False
         if parado:
-            alvos.append((r, vend))
+            vend -= min(vend, int((ja_baixado or {}).get(cod, 0) or 0))
+            if vend > 0:
+                alvos.append((r, vend))
     if not alvos:
         return 0
 
@@ -7623,6 +7662,14 @@ def upload_parcial(records: list, zerados: list = None, do_sync: bool = True,
             {r["codigo"]: r.get("qtd_vendida", 0) for r in list(records) + _zer_dicts},
             data_ref, now,
         )
+        # Queda do dia que já baixou a venda antes de ela aparecer (leitura
+        # antes da 1ª escrita, pela cota do Turso).
+        _ja_baixado = _quedas_sem_venda_do_dia(
+            conn,
+            [r["codigo"] for r in records
+             if int(vendas_periodo.get(_codigo_key(r["codigo"]), 0) or 0) > 0],
+            data_ref,
+        )
         # Zerados (vieram com estoque 0) que tinham saldo: viram saída em
         # variacao_estoque, como os ausentes do upload de estoque.
         _zer_cods = [z["codigo"] if isinstance(z, dict) else z for z in (zerados or [])]
@@ -7717,7 +7764,8 @@ def upload_parcial(records: list, zerados: list = None, do_sync: bool = True,
         n_repo = _detectar_reposicao_batch(records, conn, now)
 
         popular_contagem(records, upload_id, conn, zerados=zerados)
-        n_vend_ct = _incluir_vendas_na_contagem(records, vendas_periodo, estado_atual, conn, now)
+        n_vend_ct = _incluir_vendas_na_contagem(records, vendas_periodo, estado_atual, conn, now,
+                                               ja_baixado=_ja_baixado)
 
         conn.commit()
         if do_sync:
