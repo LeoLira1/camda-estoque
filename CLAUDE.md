@@ -299,12 +299,17 @@ antemão em vez de redescobri-las:
 
 ## Princípio ativo: casamento por nome (`_lookup_pa_from_index`)
 
-- O fuzzy (cutoff 0,72) compara o **miolo** do nome (`_pcore`): sem tamanho e sem
-  palavras de apresentação (`INJETAVEL`, `FRASCO`, `POUR ON`, `SPOT ON`, `USO TOPICO`…).
-  Sem isso, "AMOX JA INJETAVEL FRASCO" casava 78% com "DECTOMAX INJETAVEL FRASCO" e
-  herdava Doramectina. O app Android (repositório `Principioativo`, `PaMatcher.kt` +
-  `miolo()`) usa a MESMA regra — mude os dois juntos.
-- `_auto_cache_principios_ativos` chama com `permitir_fuzzy=False`: palpite por
+- **Semelhança de nome NUNCA define o P.A.** `permitir_fuzzy` é `False` por padrão e
+  nenhum lugar passa `True`: o casamento para em "chave contém o nome"; sem isso o produto
+  fica "sem P.A." (aba 🧬, busca, alerta, mapeador). Antes herdava do parecido e saía
+  errado: MAGNUM do MAXSAN, PERITO do SPERTO, ZEUS do TERMINUS, TAURA do BAZUKA.
+- O nome parecido vira só **sugestão** no mapeador (`_sugerir_pa_por_semelhanca`:
+  "Parecido com X, que é Y. Confirmar"), nunca pré-selecionada. Compara o **miolo** do nome
+  (`_pcore`, corte 0,72): sem tamanho e sem palavras de apresentação (`INJETAVEL`,
+  `FRASCO`, `POUR ON`, `SPOT ON`, `USO TOPICO`…).
+- O camda-mcp (`PaMatcher` em `src/pa.ts`) e o app Android (`Principioativo`,
+  `PaMatcher.kt`) usam a MESMA regra — mude os três juntos.
+- `_auto_cache_principios_ativos` grava só o que casou de forma firme: palpite por
   semelhança **não** vira cadastro no banco (antes virava, e ficava errado para sempre).
   Linhas gravadas por ele têm `categoria` vazia; a aba 🧬 tem "🧹 Revisar P.A.s gravados
   automaticamente" para achar/remover as que o critério atual não confirma.
