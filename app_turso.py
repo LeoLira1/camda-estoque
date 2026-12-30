@@ -1669,7 +1669,7 @@ def _build_pa_lookup(mapa: dict) -> tuple:
     cat_ns = {_pstrip(_pnorm(k)): v for k, v in mapa.items()}
     cat_n_keys = sorted(cat_n.keys(), key=len, reverse=True)
     cat_ns_keys = sorted(cat_ns.keys(), key=len, reverse=True)
-    # miolo → P.A., para o fuzzy comparar só o que identifica o produto
+    # miolo → P.A., para a sugestão comparar só o que identifica o produto
     cat_core = {}
     for k, v in mapa.items():
         c = _pcore(_pnorm(k))
@@ -1680,11 +1680,13 @@ def _build_pa_lookup(mapa: dict) -> tuple:
 
 def _lookup_pa_from_index(nome: str, mapa: dict, cat_n: dict, cat_ns: dict,
                           cat_n_keys: list, cat_ns_keys: list,
-                          cat_core: dict = None, permitir_fuzzy: bool = True) -> str:
+                          cat_core: dict = None, permitir_fuzzy: bool = False) -> str:
     """Retorna o princípio ativo para um nome de produto usando match multi-etapa.
 
-    O fuzzy compara o miolo do nome (_pcore); com permitir_fuzzy=False ele é
-    pulado (usado ao GRAVAR no banco: só vale o que casou de forma firme)."""
+    Nome só PARECIDO não define o P.A. (PERITO não é SPERTO): sem casamento firme
+    volta "" e o produto fica sem P.A. O palpite por semelhança é
+    _sugerir_pa_por_semelhanca, só para o usuário confirmar. Não passe
+    permitir_fuzzy=True para mostrar, buscar ou gravar P.A."""
     chave = nome.strip().upper()
     chave_n = _pnorm(chave)
     chave_s = _pstrip(chave_n)
@@ -1720,6 +1722,23 @@ def _lookup_pa_from_index(nome: str, mapa: dict, cat_n: dict, cat_ns: dict,
     if m:
         return cat_ns[m[0]]
     return ""
+
+
+def _sugerir_pa_por_semelhanca(nome: str, idx: tuple) -> tuple:
+    """Para produto SEM P.A.: (P.A., produto de origem) do cadastro de nome mais
+    parecido (miolo, corte 0,72), ou ("", ""). É só sugestão: nunca grave nem
+    mostre como o P.A. do produto. Mesma regra do PaMatcher.sugerir do camda-mcp
+    e do app Principioativo."""
+    mapa, cat_core = idx[0], idx[5]
+    core = _pcore(_pnorm(str(nome)))
+    if not core or _lookup_pa_from_index(str(nome), *idx):
+        return "", ""
+    m = _gcm(core, list(cat_core.keys()), n=1, cutoff=0.72)
+    if not m:
+        return "", ""
+    # a última chave com esse miolo é a que está no cat_core
+    origem = next(k for k in reversed(list(mapa)) if _pcore(_pnorm(k)) == m[0])
+    return cat_core[m[0]], origem
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -4544,7 +4563,7 @@ def _auto_cache_principios_ativos(produtos: list, conn) -> int:
         if not mapa_combinado:
             return 0
 
-        # Índice fuzzy é caro de construir; cachear enquanto catálogo/banco não mudam de tamanho
+        # Índice de nomes é caro de construir; cachear enquanto catálogo/banco não mudam de tamanho
         cache_key = (len(mapa_excel), len(pa_db))
         if _PA_IDX_CACHE.get("key") != cache_key:
             _PA_IDX_CACHE["key"] = cache_key
@@ -5768,19 +5787,14 @@ def _render_pa_mapper(df_mestre: pd.DataFrame, mapa_combinado: dict, kp: str) ->
     )
     if mapa_combinado:
         idx = _build_pa_lookup(mapa_combinado)
-        cat_core = idx[5]
         def _atual(nome: str) -> str:
             return _lookup_pa_from_index(nome, *idx) or ""
-        def _sugerir(nome: str) -> str:
-            # só sugere com semelhança razoável do miolo; antes vinha o "menos
-            # diferente" do catálogo (cutoff 0) e um Salvar distraído gravava errado
-            core = _pcore(_pnorm(str(nome)))
-            m = _gcm(core, list(cat_core.keys()), n=1, cutoff=0.6) if core else []
-            return cat_core[m[0]] if m else ""
+        def _sugerir(nome: str) -> tuple:
+            return _sugerir_pa_por_semelhanca(nome, idx)
         pa_opcoes = sorted(set(mapa_combinado.values()))
     else:
         def _atual(nome: str) -> str: return ""
-        def _sugerir(nome: str) -> str: return ""
+        def _sugerir(nome: str) -> tuple: return "", ""
         pa_opcoes = []
 
     nomes = df_todos["produto"].tolist()
@@ -5817,13 +5831,19 @@ def _render_pa_mapper(df_mestre: pd.DataFrame, mapa_combinado: dict, kp: str) ->
             st.caption(f"Qtd: **{int(row['quantidade'])} un.** — P.A. atual: ✅ *{pa_cur}* — salve para corrigir.")
         else:
             st.caption(f"Qtd: **{int(row['quantidade'])} un.** — Sem P.A. mapeado.")
-        padrao = pa_cur or _sugerir(prod)
+        # A sugestão NÃO vem pré-selecionada: um Salvar distraído gravaria o P.A. do
+        # produto parecido. Ela fica em 2º na lista e o usuário tem de escolher.
+        pa_sug, origem_sug = ("", "") if pa_cur else _sugerir(prod)
+        if pa_sug:
+            st.caption(f"💡 Parecido com **{origem_sug}**, que é *{pa_sug}*. "
+                       "Confirmar: se for o mesmo, escolha na lista (2ª opção) e salve.")
         NOVO = "➕ Digitar novo P.A…"
         ESCOLHA = "— escolha o P.A. —"
-        lista = [padrao or ESCOLHA] + [p for p in pa_opcoes if p != padrao] + [NOVO]
+        lista = ([pa_cur or ESCOLHA] + ([pa_sug] if pa_sug else [])
+                 + [p for p in pa_opcoes if p not in (pa_cur, pa_sug)] + [NOVO])
         pa_sel = st.selectbox(
             "Princípio Ativo", lista, key=f"{kp}_pa_{prod}",
-            help="Escolha da lista (a primeira é a sugestão, quando há) ou '➕ Digitar novo' para um P.A. inédito.",
+            help="Escolha da lista (a sugestão, quando há, é a 2ª opção) ou '➕ Digitar novo' para um P.A. inédito.",
         )
         pa_final = pa_sel
         if pa_sel == NOVO:
@@ -10942,7 +10962,8 @@ def get_mais_menos_movimentados(data_inicio: str, data_fim: str, grupo: str = "T
 @st.cache_data(ttl=1800)
 def get_produtos_sem_principio_ativo() -> list:
     """Retorna defensivos do estoque que não têm princípio ativo resolvível,
-    usando o mesmo matching fuzzy multi-etapa da aba P. Ativos."""
+    usando o mesmo matching multi-etapa da aba P. Ativos (nome só parecido com
+    outro produto não conta: ele entra nesta lista)."""
     try:
         conn = get_db()
         rows = conn.execute("""
